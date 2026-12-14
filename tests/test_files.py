@@ -1,0 +1,159 @@
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+from a2a.types.a2a_pb2 import Part
+from conftest import Agent, gateway
+from mcp import Client
+from test_mcp import call
+
+from a2a_mcp.config import Settings
+from a2a_mcp.files.store import FileStore
+from a2a_mcp.limits import BridgeError
+
+
+class FileAgent(Agent):
+    async def invoke(self, user_input, context_id=None, **kwargs):
+        self.calls.append(user_input)
+        if user_input == "no files":
+            return "plain reply"
+        if user_input.startswith("native"):
+            part = kwargs["context"].message.parts[1]
+            assert part.filename == "sales.csv" and part.url.startswith("https://")
+            return [Part(text="OK"), Part(raw=b"native bytes", filename="data.bin")]
+        ref = json.loads(re.search(r"^Input: (.*)$", user_input, re.M)[1])["ref"]
+        async with httpx.AsyncClient(trust_env=False) as http:
+            if ref.startswith("http"):
+                data = (await http.get(ref)).raise_for_status().content
+                self.endpoint = re.search(r"^Upload endpoint: (.*)$", user_input, re.M)[1]
+                for name in ("report.txt", "b.csv"):
+                    r = await http.post(self.endpoint, files={"file": (name, data[::-1])})
+                    r.raise_for_status()
+            else:
+                data = await asyncio.to_thread(Path(ref).read_bytes)
+                out = Path(re.search(r"^Write .*directory: (.*)$", user_input, re.M)[1])
+                (out / "report.txt").write_bytes(data[::-1])
+                (out / "b.csv").write_bytes(data[::-1])
+                (out / "bad").symlink_to(Path(ref))
+        return "ready"
+
+
+@pytest.mark.parametrize("mode", ["http", "shared"])
+async def test_roundtrip(tmp_path, mode):
+    agent = FileAgent()
+    async with (
+        gateway(agent, file_mode=mode, file_dir=tmp_path) as url,
+        httpx.AsyncClient(trust_env=False) as h,
+        Client(url + "/mcp") as c,
+    ):
+        tools = {t.name for t in (await c.list_tools()).tools}
+        assert "prepare_upload" in tools
+        payload = b"test\x00data"
+        p = await call(c, "prepare_upload", filename="数据.csv", size=len(payload))
+        assert (await h.get(p["file"]["ref"])).status_code == 404
+        assert (await h.put(p["upload_url"], content=b"short")).status_code == 409
+        ok = await h.put(p["upload_url"], content=payload)
+        assert ok.status_code == 201, ok.text
+        assert ok.json()["size"] == len(payload)
+        assert (await h.put(p["upload_url"], content=payload)).status_code == 404
+        assert (await h.get(p["file"]["ref"])).content == payload
+        args = {
+            "message": "process",
+            "files": [p["file"]],
+            "accept_files": True,
+            "request_id": "op1",
+        }
+        res = await call(c, "send_message", **args)
+        assert await call(c, "send_message", **args) == res
+        answer = await call(c, "get_task", task_id=res["task_id"], wait_seconds=3)
+        assert answer["message"] == "ready", answer
+        assert sorted(f["name"] for f in answer["files"]) == ["b.csv", "report.txt"]
+        for f in answer["files"]:
+            assert (await h.get(f["ref"])).content == payload[::-1]
+        if mode == "shared":
+            assert "file_warnings" in answer
+        else:
+            assert (
+                await h.post(agent.endpoint, files={"file": ("late.txt", b"bad")})
+            ).status_code == 404
+        repeated = await call(c, "get_task", task_id=res["task_id"])
+        assert repeated == answer
+        plain = await call(c, "send_message", message="no files")
+        await call(c, "get_task", task_id=plain["task_id"], wait_seconds=2)
+        assert agent.calls[0].startswith("process")
+        assert agent.calls[1:] == ["no files"]
+
+
+async def test_native(tmp_path):
+    async with (
+        gateway(FileAgent(), file_mode="http", file_dir=tmp_path, native_files=True) as url,
+        httpx.AsyncClient(trust_env=False) as h,
+        Client(url + "/mcp") as c,
+    ):
+        res = await call(
+            c,
+            "send_message",
+            message="native",
+            accept_files=True,
+            files=[{"name": "sales.csv", "ref": "https://example.com/sales.csv"}],
+        )
+        answer = await call(c, "get_task", task_id=res["task_id"], wait_seconds=3)
+        assert answer["status"] == "completed", answer
+        assert "raw" not in answer["artifacts"][0]["parts"][1]
+        assert (await h.get(answer["files"][0]["ref"])).content == b"native bytes"
+
+
+async def test_invalid_files(tmp_path):
+    async with (
+        gateway(
+            Agent(), file_mode="http", file_dir=tmp_path, max_file_size=8, storage_limit=10
+        ) as url,
+        httpx.AsyncClient(trust_env=False) as h,
+        Client(url + "/mcp") as c,
+    ):
+        for name in ["../passwords", "x/y", "..", "<html>", "bad\nfile", ""]:
+            assert (await c.call_tool("prepare_upload", {"filename": name})).is_error
+        for ref in [
+            "file:///etc/hosts",
+            "ftp://host/in",
+            "http://one:two@test.invalid/path",
+            "javascript:bad",
+        ]:
+            assert (
+                await c.call_tool(
+                    "send_message", {"message": "x", "files": [{"ref": ref, "name": "x"}]}
+                )
+            ).is_error
+        p = await call(c, "prepare_upload", filename="ok")
+        assert (await h.put(p["upload_url"], content=b"x" * 9)).status_code == 413
+        assert (await h.put(p["upload_url"], content=b"x" * 8)).status_code == 201
+        p2 = await call(c, "prepare_upload", filename="ok")
+        assert (await h.put(p2["upload_url"], content=b"x" * 3)).status_code == 413
+        assert (await h.put(p2["upload_url"], content=b"x" * 2)).status_code == 201
+
+
+async def test_storage_recovery(tmp_path):
+    cfg = Settings("http://localhost:1", file_mode="http", file_dir=tmp_path)
+    store = FileStore(cfg)
+    ex = store.new_exchange(True)
+    ex.task = "test-task"
+    store.save(ex)
+    store.prepare("a.txt", 2)
+    item = next(iter(store.items.values()))
+
+    async def chunks():
+        yield b"ab"
+
+    await store.write(item, chunks())
+    recovered = FileStore(cfg)
+    stored = recovered.items[item.key]
+    assert recovered.for_task("test-task").key == ex.key
+    assert recovered.blob(stored).read_bytes() == b"ab"
+    with pytest.raises(BridgeError):
+        await recovered.write(stored, chunks())
+    stored.expires = 0
+    recovered.sweep()
+    assert not recovered.blob(stored).exists() and recovered.used == 0

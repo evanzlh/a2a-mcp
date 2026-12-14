@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import sys
+from pathlib import Path
 
 import uvicorn
 from a2a.utils.errors import A2AError
@@ -13,6 +15,13 @@ from httpx import HTTPError
 from . import __version__
 from .config import Settings
 from .server import application
+
+
+def byte_count(value: str) -> int:
+    match = re.fullmatch(r"(\d+)([KMGT]?)I?B?", value.upper())
+    if not match:
+        raise argparse.ArgumentTypeError("Use bytes or a size such as 128MB")
+    return int(match[1]) << (10 * " KMGT".index(match[2] or " "))
 
 
 def parse_args(argv: list[str] | None = None) -> Settings:
@@ -44,6 +53,25 @@ def parse_args(argv: list[str] | None = None) -> Settings:
     )
     parser.add_argument(
         "--request-ttl", type=int, default=3600, help="Seconds to replay a request_id"
+    )
+    files = parser.add_argument_group("optional file exchange")
+    mode = files.add_mutually_exclusive_group()
+    mode.add_argument("--file-mode", choices=["off", "http", "shared"], default="off")
+    mode.add_argument(
+        "--enable-files",
+        dest="file_mode",
+        action="store_const",
+        const="http",
+        help="Alias for --file-mode http",
+    )
+    files.add_argument(
+        "--file-dir", type=Path, help="Private storage root (required in shared mode)"
+    )
+    files.add_argument("--file-ttl", type=int, default=86400, help="File lifetime in seconds")
+    files.add_argument("--max-file-size", type=byte_count, default="100MB")
+    files.add_argument("--storage-limit", type=byte_count, default="1GB")
+    files.add_argument(
+        "--native-files", action="store_true", help="Send HTTP inputs as A2A URL Parts"
     )
     args = parser.parse_args(argv)
     try:

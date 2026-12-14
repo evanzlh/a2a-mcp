@@ -18,6 +18,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from . import __version__
 from .bridge import Bridge
 from .config import Settings
+from .files.exchange import FileRef
+from .files.routes import FileRoutes
 from .limits import BridgeError, Result
 from .upstream import connect
 
@@ -88,20 +90,55 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
     async def get_agent_card() -> Result:
         return card
 
-    @server.tool(
-        description=(
-            f"{summary}. Send a task or question. Omit IDs for a new conversation, use context_id "
-            "for a follow-up or task_id to answer input_required. Use a unique request_id per "
-            "submission and reuse it only for an identical retry. Poll get_task if still working."
-        )
+    send_description = (
+        f"{summary}. Send a task or question. Omit IDs for a new conversation, use context_id "
+        "for a follow-up or task_id to answer input_required. Use a unique request_id per "
+        "submission and reuse it only for an identical retry. Poll get_task if still working."
     )
-    async def send_message(
-        message: Annotated[str, Field(min_length=1)],
-        context_id: Identifier | None = None,
-        task_id: Identifier | None = None,
-        request_id: Identifier | None = None,
-    ) -> Result:
-        return await _call(bridge.send(message, context_id, task_id, request_id))
+    if bridge.transfers:
+        store = bridge.transfers.store
+
+        @server.tool(
+            description=(
+                "Prepare one upload. PUT the raw bytes with HTTP to upload_url before passing file "
+                "to send_message. The URLs are temporary access credentials."
+            )
+        )
+        async def prepare_upload(
+            filename: str, size: Annotated[int, Field(ge=0)] | None = None
+        ) -> Result:
+            try:
+                return store.prepare(filename, size)
+            except BridgeError as exc:
+                raise ToolError(str(exc)) from None
+
+        @server.tool(
+            name="send_message",
+            description=send_description
+            + " For local inputs call prepare_upload, PUT, then pass the file refs. "
+            "Set accept_files=true to receive output file URLs.",
+        )
+        async def send_with_files(
+            message: Annotated[str, Field(min_length=1)],
+            context_id: Identifier | None = None,
+            task_id: Identifier | None = None,
+            request_id: Identifier | None = None,
+            files: Annotated[list[FileRef], Field(max_length=64)] | None = None,
+            accept_files: bool = False,
+        ) -> Result:
+            return await _call(
+                bridge.send(message, context_id, task_id, request_id, files, accept_files)
+            )
+    else:
+
+        @server.tool(description=send_description)
+        async def send_message(
+            message: Annotated[str, Field(min_length=1)],
+            context_id: Identifier | None = None,
+            task_id: Identifier | None = None,
+            request_id: Identifier | None = None,
+        ) -> Result:
+            return await _call(bridge.send(message, context_id, task_id, request_id))
 
     @server.tool(
         description=(
@@ -126,6 +163,8 @@ def make_app(bridge: Bridge) -> Starlette:
         json_response=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+    if bridge.transfers:
+        FileRoutes(bridge.transfers.store).install(app)
     app.add_middleware(Access, cfg=bridge.cfg)
     return app
 

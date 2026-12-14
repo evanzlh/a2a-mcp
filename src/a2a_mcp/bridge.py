@@ -13,6 +13,8 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 
+from .files.exchange import FileRef, Transfers
+from .files.store import Exchange, FileStore
 from .limits import BridgeError, Limits, Result
 from .upstream import Reply, Upstream, render
 
@@ -22,14 +24,31 @@ class Bridge:
         self.upstream = upstream
         self.cfg = upstream.cfg
         self.limits = Limits(upstream)
+        self.transfers = Transfers(FileStore(self.cfg)) if self.cfg.file_mode != "off" else None
+        self.sweeper = (
+            asyncio.create_task(self.transfers.store.cleanup()) if self.transfers else None
+        )
 
     async def close(self) -> None:
         await self.limits.close()
+        if self.sweeper:
+            self.sweeper.cancel()
+            await asyncio.gather(self.sweeper, return_exceptions=True)
 
-    async def _result(self, reply: Reply, *, submitted: bool = False) -> Result:
+    async def _result(
+        self, reply: Reply, ex: Exchange | None = None, *, submitted: bool = False
+    ) -> Result:
         if isinstance(reply, a2a.Task):
             self.limits.observe(reply, submitted=submitted)
-        return render(reply)
+            if not ex and self.transfers:
+                ex = self.transfers.store.for_task(reply.id)
+        result = render(reply)
+        if self.transfers:
+            try:
+                await self.transfers.attach(reply, result, ex)
+            except OSError:
+                result["file_warnings"] = ["File exchange unavailable. Check server storage."]
+        return result
 
     async def send(
         self,
@@ -37,14 +56,34 @@ class Bridge:
         context_id: str | None = None,
         task_id: str | None = None,
         request_id: str | None = None,
+        files: list[FileRef] | None = None,
+        accept_files: bool = False,
     ) -> Result:
         if not message.strip():
             raise BridgeError("message cannot be blank")
-        payload = json.dumps([message, context_id, task_id], sort_keys=True)
+        attachments = files or []
+        if not self.transfers and (attachments or accept_files):
+            raise BridgeError("File exchange is disabled on this instance")
+        payload = json.dumps(
+            [
+                message,
+                context_id,
+                task_id,
+                [file.model_dump() for file in attachments],
+                accept_files,
+            ],
+            sort_keys=True,
+        )
         digest = hashlib.sha256(payload.encode()).digest()
 
         async def submit() -> Result:
-            parts = [a2a.Part(text=message)]
+            ex = None
+            if self.transfers:
+                parts, ex = await self.transfers.prepare(
+                    message, task_id, attachments, accept_files
+                )
+            else:
+                parts = [a2a.Part(text=message)]
             try:
                 async with asyncio.timeout(self.cfg.request_timeout):
                     reply = await self.upstream.send(parts, context_id, task_id, request_id)
@@ -59,7 +98,7 @@ class Bridge:
                     "submission_unknown: no reliable acknowledgement from A2A. "
                     "The task may have started. Do not resubmit with a new request_id."
                 ) from None
-            return await self._result(reply, submitted=True)
+            return await self._result(reply, ex, submitted=True)
 
         return await self.limits.submit(request_id, digest, submit)
 
