@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from copy import deepcopy
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -131,16 +131,10 @@ class Upstream:
         try:
             async with asyncio.timeout_at(deadline):
                 if self.streaming:
-                    try:
-                        await self._subscribe(task_id)
-                    except (
-                        A2AError,
-                        httpx.HTTPError,
-                        NotImplementedError,
-                        ValueError,
-                        TimeoutError,
+                    with suppress(
+                        A2AError, httpx.HTTPError, NotImplementedError, ValueError, TimeoutError
                     ):
-                        pass
+                        await self._subscribe(task_id)
                     task = await self.snapshot(task_id)
                 while task.status.state in RUNNING:
                     await asyncio.sleep(self.cfg.poll_interval)

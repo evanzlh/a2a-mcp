@@ -8,10 +8,11 @@ from a2a_adapter.base_adapter import AdapterMetadata
 
 
 @asynccontextmanager
-async def serve(app):
+async def serve(app, sock=None):
     """Serve real HTTP, including SSE, on an OS-assigned loopback port."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+    with sock or socket.socket() as listener:
+        if not sock:
+            listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         server = uvicorn.Server(
             uvicorn.Config(
@@ -73,3 +74,19 @@ class Agent(BaseA2AAdapter):
 def upstream_app(agent, **kwargs):
     # Deliberately advertise an internal-only host as happens with port forwarding.
     return to_a2a(agent, url="http://internal.invalid:7777/", **kwargs)
+
+
+@asynccontextmanager
+async def gateway(agent, **kwargs):
+    from a2a_mcp.config import Settings
+    from a2a_mcp.server import application
+
+    async with serve(upstream_app(agent, auth_token="upstream-secret")) as url:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            cfg = Settings(
+                url, port=port, a2a_token="upstream-secret", poll_interval=0.03, **kwargs
+            )
+            async with application(cfg) as app, serve(app, listener) as base:
+                yield base

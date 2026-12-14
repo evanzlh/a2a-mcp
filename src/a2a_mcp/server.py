@@ -1,0 +1,140 @@
+"""One Streamable HTTP MCP endpoint for one upstream Agent Card."""
+
+import secrets
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
+from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from . import __version__
+from .bridge import Bridge
+from .config import Settings
+from .limits import BridgeError, Result
+from .upstream import connect
+
+Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$")]
+Wait = Annotated[
+    int, Field(ge=0, le=300, description="Wait up to this many seconds. Zero polls once.")
+]
+
+
+class Access:
+    """Authenticate requests before MCP dispatch, without buffering response streams."""
+
+    def __init__(self, app: ASGIApp, cfg: Settings) -> None:
+        self.app = app
+        self.token = cfg.mcp_token
+        base = urlsplit(cfg.base_url)
+        self.hosts = {base.netloc, f"{cfg.host}:{cfg.port}"}
+        self.hosts.update(f"{host}:{cfg.port}" for host in ("localhost", "127.0.0.1", "[::1]"))
+        self.wildcard = cfg.host in ("0.0.0.0", "::") and not cfg.public_url
+        self.origins = {f"{base.scheme}://{base.netloc}"}
+        self.origins.update(f"http://{host}" for host in self.hosts if base.scheme == "http")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            if not self.wildcard and headers.get("host", "") not in self.hosts:
+                await JSONResponse({"error": "Invalid host"}, status_code=421)(scope, receive, send)
+                return
+            if "origin" in headers and headers["origin"] not in self.origins:
+                await JSONResponse({"error": "Invalid origin"}, status_code=403)(
+                    scope, receive, send
+                )
+                return
+            if self.token and not scope["path"].startswith("/files/"):
+                scheme, _, value = headers.get("authorization", "").partition(" ")
+                if scheme.lower() != "bearer" or not secrets.compare_digest(
+                    value.encode(), self.token.encode()
+                ):
+                    response = JSONResponse(
+                        {"error": "Unauthorized"},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    await response(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+async def _call(operation: Awaitable[Result]) -> Result:
+    try:
+        return await operation
+    except BridgeError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def make_server(bridge: Bridge) -> MCPServer[Any]:
+    card = bridge.upstream.card
+    name = " ".join(card["name"].split())[:128]
+    description = bridge.cfg.description or card.get("description", "")
+    summary = f"{name} — {' '.join(description.split())[:384]}"
+    server: MCPServer[Any] = MCPServer(
+        name=name,
+        version=__version__,
+        instructions=f"{summary}. Delegate with send_message. Use get_agent_card for details.",
+    )
+
+    @server.tool(description="Read the full A2A Agent Card, including skills and examples.")
+    async def get_agent_card() -> Result:
+        return card
+
+    @server.tool(
+        description=(
+            f"{summary}. Send a task or question. Omit IDs for a new conversation, use context_id "
+            "for a follow-up or task_id to answer input_required. Use a unique request_id per "
+            "submission and reuse it only for an identical retry. Poll get_task if still working."
+        )
+    )
+    async def send_message(
+        message: Annotated[str, Field(min_length=1)],
+        context_id: Identifier | None = None,
+        task_id: Identifier | None = None,
+        request_id: Identifier | None = None,
+    ) -> Result:
+        return await _call(bridge.send(message, context_id, task_id, request_id))
+
+    @server.tool(
+        description=(
+            "Get task status and results. Wait until completion, failure, cancellation or required "
+            "input. A wait timeout does not cancel the task. Repeat if submitted or working."
+        )
+    )
+    async def get_task(task_id: Identifier, wait_seconds: Wait = 0) -> Result:
+        return await _call(bridge.get(task_id, wait_seconds))
+
+    @server.tool(description="Request cancellation of the remote task. Check its returned status.")
+    async def cancel_task(task_id: Identifier) -> Result:
+        return await _call(bridge.cancel(task_id))
+
+    return server
+
+
+def make_app(bridge: Bridge) -> Starlette:
+    # Access validates the externally advertised Host and Origin for every route.
+    app = make_server(bridge).streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    app.add_middleware(Access, cfg=bridge.cfg)
+    return app
+
+
+@asynccontextmanager
+async def application(cfg: Settings) -> AsyncIterator[Starlette]:
+    async with connect(cfg) as upstream:
+        bridge = Bridge(upstream)
+        try:
+            yield make_app(bridge)
+        finally:
+            await bridge.close()
