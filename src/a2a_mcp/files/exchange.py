@@ -1,6 +1,7 @@
 """Build provider instructions and publish task outputs independently of agent text."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ class FileRef(BaseModel):
 
 
 def _open_regular(directory: Path, name: str) -> int:
-    """Read only regular, unlinked-by-others files in the designated directory."""
+    """Open only regular files with a single hard link in the designated directory."""
     flags = os.O_RDONLY | os.O_NOFOLLOW
     fd = os.open(directory, flags | os.O_DIRECTORY)
     try:
@@ -83,7 +84,7 @@ class Transfers:
     def __init__(self, store: FileStore):
         self.store = store
         self.cfg = store.cfg
-        self._publishing = asyncio.Lock()
+        self._publishing: dict[str, asyncio.Lock] = {}
 
     async def _input(self, ex: Exchange, file: FileRef) -> str:
         source = None
@@ -197,8 +198,6 @@ class Transfers:
                     ex.warnings.append("Skipped an unsafe, unreadable or oversized shared output")
         for idx, part in enumerate(_parts(result)):
             if "raw" in part:
-                import base64
-
                 data = base64.b64decode(part["raw"], validate=True)
                 try:
                     name = validate_name(part.get("filename") or f"part-{idx}.bin")
@@ -218,16 +217,16 @@ class Transfers:
                 return
         refs: list[Result] = []
         if ex and ex.output:
-            async with self._publishing:
+            lock = self._publishing.setdefault(ex.key, asyncio.Lock())
+            async with lock:
                 if not ex.sealed:
                     await self._publish(ex, result)
+                self._publishing.pop(ex.key, None)
             refs = [self.store.link(i) for i in self.store.outputs(ex)]
             if ex.warnings:
                 result["file_warnings"] = ex.warnings.copy()
         for part in _parts(result):
             if "raw" in part and refs:
-                import base64
-
                 digest = hashlib.sha256(base64.b64decode(part["raw"])).hexdigest()
                 if match := next((f for f in refs if f.get("sha256") == digest), None):
                     del part["raw"]

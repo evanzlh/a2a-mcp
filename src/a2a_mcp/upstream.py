@@ -14,7 +14,7 @@ from a2a.client.card_resolver import parse_agent_card
 from a2a.types import a2a_pb2 as a2a
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH, TransportProtocol
 from a2a.utils.errors import A2AError
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.json_format import MessageToDict, ParseError
 
 from .config import Settings, check_url
 
@@ -49,7 +49,10 @@ async def connect(cfg: Settings) -> AsyncIterator["Upstream"]:
             response = await http.get(url)
         response.raise_for_status()
         raw = response.json()
-        card = parse_agent_card(deepcopy(raw))
+        try:
+            card = parse_agent_card(deepcopy(raw))
+        except ParseError as exc:
+            raise ValueError("Invalid A2A Agent Card") from exc
         if not card.name.strip():
             raise ValueError("Agent Card has no name")
         for iface in card.supported_interfaces:
@@ -122,7 +125,12 @@ class Upstream:
 
     async def get(self, task_id: str, wait_seconds: float = 0) -> a2a.Task:
         deadline = asyncio.get_running_loop().time() + wait_seconds
-        async with asyncio.timeout(self.cfg.request_timeout):
+        initial_timeout = (
+            min(wait_seconds, self.cfg.request_timeout)
+            if wait_seconds
+            else self.cfg.request_timeout
+        )
+        async with asyncio.timeout(initial_timeout):
             task = await self.snapshot(task_id)
         if not wait_seconds or task.status.state not in RUNNING:
             return task
@@ -137,8 +145,15 @@ class Upstream:
                         await self._subscribe(task_id)
                     task = await self.snapshot(task_id)
                 while task.status.state in RUNNING:
-                    await asyncio.sleep(self.cfg.poll_interval)
+                    # Reserve time for a final poll even for a one-second wait.
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining < 0.02:
+                        break
+                    interval = min(self.cfg.poll_interval, remaining * 0.9)
+                    await asyncio.sleep(interval)
                     task = await self.snapshot(task_id)
+                    if interval < self.cfg.poll_interval:
+                        break
         except TimeoutError:
             pass  # The wait ended. The upstream task is still running.
         return task

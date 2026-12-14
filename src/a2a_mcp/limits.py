@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,7 +31,8 @@ class Entry:
 class Limits:
     """Owned by a single event loop. Admission has no await points."""
 
-    def __init__(self, upstream: Upstream) -> None:
+    def __init__(self, upstream: Upstream, finished: Callable[[a2a.Task], Awaitable[None]]) -> None:
+        self._finished = finished
         self.upstream = upstream
         self.cfg = upstream.cfg
         self._recent: deque[float] = deque()
@@ -55,18 +56,24 @@ class Limits:
         # Clients need not keep polling. Release capacity on completion, suspend,
         # expiry or loss of the task, and attempt cancellation at the run deadline.
         deadline = time.monotonic() + self.cfg.task_timeout
+        interval = 0.5
         try:
             while True:
                 remaining = deadline - time.monotonic()
-                await asyncio.sleep(min(5.0, max(0, remaining)))
+                await asyncio.sleep(min(interval, max(0, remaining)))
+                interval = min(5, interval * 2)
                 expired = time.monotonic() >= deadline
                 try:
-                    async with asyncio.timeout(self.cfg.request_timeout):
+                    timeout = self.cfg.request_timeout
+                    if not expired:
+                        timeout = min(timeout, max(0, deadline - time.monotonic()))
+                    async with asyncio.timeout(timeout):
                         reply = await self.upstream.snapshot(task_id)
-                        if reply.status.state not in RUNNING:
-                            return
-                        if expired:
-                            await self.upstream.cancel(task_id)
+                        if expired and reply.status.state in RUNNING:
+                            reply = await self.upstream.cancel(task_id)
+                    if reply.status.state not in RUNNING:
+                        await self._finished(reply)
+                        return
                 except TaskNotFoundError:
                     return
                 except Exception as exc:

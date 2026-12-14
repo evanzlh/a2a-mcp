@@ -158,3 +158,16 @@ def test_args(monkeypatch):
     )
     assert cfg.max_file_size == 1024**3 and cfg.file_mode == "http"
     assert "hidden" not in repr(cfg)
+
+
+async def test_one_second_wait_refreshes_snapshot_before_deadline():
+    count = 0
+
+    async def respond(method, params):
+        nonlocal count
+        count += 1
+        state = "WORKING" if count == 1 else "COMPLETED"
+        return {"result": {"id": "t1", "status": {"state": f"TASK_STATE_{state}"}}}
+
+    async with serve(rpc_app(respond)) as url, connect(Settings(url)) as upstream:
+        assert (await upstream.get("t1", 1)).status.state == a2a.TASK_STATE_COMPLETED

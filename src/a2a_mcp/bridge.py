@@ -23,7 +23,7 @@ class Bridge:
     def __init__(self, upstream: Upstream) -> None:
         self.upstream = upstream
         self.cfg = upstream.cfg
-        self.limits = Limits(upstream)
+        self.limits = Limits(upstream, self._finished)
         self.transfers = Transfers(FileStore(self.cfg)) if self.cfg.file_mode != "off" else None
         self.sweeper = (
             asyncio.create_task(self.transfers.store.cleanup()) if self.transfers else None
@@ -34,6 +34,11 @@ class Bridge:
         if self.sweeper:
             self.sweeper.cancel()
             await asyncio.gather(self.sweeper, return_exceptions=True)
+
+    async def _finished(self, reply: a2a.Task) -> None:
+        # Close provider upload access even when the caller never reads the result.
+        if self.transfers and (ex := self.transfers.store.for_task(reply.id)):
+            await self.transfers.attach(reply, render(reply), ex)
 
     async def _result(
         self, reply: Reply, ex: Exchange | None = None, *, submitted: bool = False

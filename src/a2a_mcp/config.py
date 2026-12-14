@@ -2,6 +2,7 @@
 
 import ipaddress
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -73,6 +74,10 @@ class Settings:
             and not self.mcp_token
         ):
             raise ValueError("Set MCP_AUTH_TOKEN when advertising an external URL")
+        if self.file_mode == "off" and self.native_files:
+            raise ValueError("--native-files requires file exchange to be enabled")
+        if self.file_mode == "shared" and not hasattr(os, "O_NOFOLLOW"):
+            raise ValueError("Shared mode needs POSIX file handles. Use --file-mode http here.")
         if self.file_mode == "shared" and self.file_dir is None:
             raise ValueError("Shared mode requires --file-dir")
         if self.file_mode != "off" and self.host in ("0.0.0.0", "::") and not self.public_url:

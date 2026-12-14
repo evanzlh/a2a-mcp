@@ -157,3 +157,71 @@ async def test_storage_recovery(tmp_path):
     stored.expires = 0
     recovered.sweep()
     assert not recovered.blob(stored).exists() and recovered.used == 0
+
+
+async def test_file_ref_forwarding_between_independent_servers(tmp_path):
+    """No caller download/re-upload, and no common disk between providers."""
+    async with (
+        gateway(Agent(), file_mode="http", file_dir=tmp_path / "one") as first,
+        gateway(FileAgent(), file_mode="http", file_dir=tmp_path / "two") as second,
+        Client(first + "/mcp") as publisher,
+        Client(second + "/mcp") as consumer,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+        p = await call(publisher, "prepare_upload", filename="file.txt")
+        await http.put(p["upload_url"], content=b"external")
+        res = await call(
+            consumer, "send_message", message="reverse", files=[p["file"]], accept_files=True
+        )
+        task = await call(consumer, "get_task", task_id=res["task_id"], wait_seconds=3)
+        link = task["files"][0]["ref"]
+        assert link.startswith(second)
+        assert (await http.get(link)).content == b"lanretxe"
+
+
+async def test_unpolled_task_closes_upload(tmp_path):
+    class Provider(Agent):
+        async def invoke(self, user_input, context_id=None, **kwargs):
+            self.endpoint = re.search(r"^Upload endpoint: (.*)$", user_input, re.M)[1]
+            self.started.set()
+            return "done"
+
+    agent = Provider()
+    async with (
+        gateway(agent, file_mode="http", file_dir=tmp_path) as base,
+        Client(base + "/mcp") as client,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+        sent = await call(client, "send_message", message="no files", accept_files=True)
+        await asyncio.wait_for(agent.started.wait(), 2)
+        async with asyncio.timeout(3):
+            while (await http.post(agent.endpoint)).status_code != 404:  # noqa: ASYNC110 - remote state
+                await asyncio.sleep(0.1)
+        task = await call(client, "get_task", task_id=sent["task_id"])
+        assert task["status"] == "completed" and "file_warnings" in task
+
+
+async def test_inbox(tmp_path):
+    async with (
+        gateway(FileAgent(), file_mode="shared", file_dir=tmp_path) as url,
+        Client(url + "/mcp") as c,
+    ):
+        file = tmp_path / "inbox" / "data.txt"
+        await asyncio.to_thread(file.write_text, "local")
+        sent = await call(
+            c,
+            "send_message",
+            message="reverse",
+            accept_files=True,
+            files=[{"name": file.name, "ref": file.as_uri()}],
+        )
+        task = await call(c, "get_task", task_id=sent["task_id"], wait_seconds=3)
+        assert len(task["files"]) == 2
+        bad = tmp_path / "inbox" / "outside.txt"
+        bad.symlink_to(tmp_path / "secret")
+        assert (
+            await c.call_tool(
+                "send_message",
+                {"message": "read", "files": [{"name": bad.name, "ref": bad.as_uri()}]},
+            )
+        ).is_error
