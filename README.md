@@ -1,3 +1,123 @@
 # a2a-mcp
 
-Expose one A2A agent as an MCP server over Streamable HTTP.
+将一个已有的 A2A Agent 接到一个 MCP 地址。客户端只需要支持 Streamable HTTP 和普通 MCP Tools，就可以委派任务、等待结果、补充输入和取消任务。每个实例只连接一个 Agent，客户端自行管理多个 MCP 地址。
+
+```text
+MCP Client ─── /mcp ───► a2a-mcp ─── JSON-RPC ──► A2A Server ──► Agent
+            /files/* ──►    │                         │
+                         临时文件 ◄── HTTP 或共享目录 ──┘
+```
+
+## 一分钟验收
+
+需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。在项目根目录运行下面的命令。首次执行需要下载依赖。
+
+```bash
+uv run --locked python examples/smoke.py
+```
+
+脚本在随机回环端口启动一个 [a2a-adapter](https://github.com/hybroai/a2a-adapter) 示例 Agent 和一个独立的桥接进程。官方 MCP 客户端提交任务，回答 Agent 的追问，下载并核对文件。脚本退出时关闭两个进程并清理临时目录。无需模型账号。
+
+```text
+Which city?
+postcard.txt — Greetings from Shanghai!
+PASS: A2A -> MCP, multi-turn task and file download
+```
+
+## 接入自己的 Agent
+
+假设 A2A Server 已在 `http://127.0.0.1:9011` 运行。尚无上游时，可以在另一个终端运行 `uv run --locked python examples/demo_agent.py`。如果已配置 Codex，也可以在目标项目中运行 `a2a-adapter codex --port 9011`。
+
+```bash
+uv run --locked a2a-mcp --url http://127.0.0.1:9011
+```
+
+将 **`http://127.0.0.1:9000/mcp`** 填入客户端。使用 `mcpServers` 的客户端可以参考以下配置，具体字段由宿主决定。
+
+```json
+{
+  "mcpServers": {
+    "postcard": {
+      "type": "http",
+      "url": "http://127.0.0.1:9000/mcp"
+    }
+  }
+}
+```
+
+如需脱离项目目录运行，可以从本地源码安装。运行时无需安装 `a2a-adapter`。
+
+```bash
+uv tool install .
+a2a-mcp --url http://127.0.0.1:9011 --port 9000
+```
+
+## 工具契约
+
+启动时桥接器读取 Agent Card。`send_message` 的工具描述和 Server Instructions 包含 Agent 名称和简短描述。`--description` 可以替换短描述。Skill、示例等完整信息通过 `get_agent_card` 读取。宿主自行决定何时将工具定义加载到模型上下文。
+
+| 工具 | 用途 |
+|---|---|
+| `get_agent_card()` | 返回启动时获取的原始 Agent Card |
+| `send_message(message, context_id?, task_id?, request_id?)` | 发起任务、继续会话或回答问题 |
+| `get_task(task_id, wait_seconds=0)` | 查询任务或等待 0–300 秒，返回状态和完整结果 |
+| `cancel_task(task_id)` | 请求上游取消，以返回的实际状态为准 |
+| `prepare_upload(filename, size?)` | 开启文件交换后才会出现，返回单次上传地址及 FileRef |
+
+开启文件交换后，`send_message` 增加 `files` 和 `accept_files`。普通文本调用无需传这两个参数。
+
+### 一次多轮委派
+
+以下每一行表示一次 MCP 工具调用。示例中的 `T1` 和 `C1` 要换成上游返回的 ID。
+
+```text
+send_message(message="postcard", request_id="op-1")
+get_task(task_id="T1", wait_seconds=15)
+# 若 status 为 input_required，就在原任务上回答
+send_message(message="Shanghai", task_id="T1", request_id="op-2")
+get_task(task_id="T1", wait_seconds=15)
+# 完成后继续同一会话中的新任务
+send_message(message="Hangzhou", context_id="C1", request_id="op-3")
+```
+
+- 省略两个 ID 即请求新会话。上游决定会话隔离和历史保留方式。
+- `submitted`、`working` 表示仍在执行。再次调用 `get_task` 即可。等待超时或客户端停止等待不会自动取消远程任务。
+- `input_required`、`auth_required` 会立即结束等待。根据上游指引处理授权，避免将长期密钥作为普通聊天内容发送。
+- `completed`、`failed`、`canceled`、`rejected` 为终态。结果直接返回，可能包含 `message`、`artifacts`、`parts`、`files` 和 `file_warnings`。工具调用成功不代表远程任务成功，请检查 `status`。
+- 上游直接返回 Message 时，工具返回 `completed` 和消息内容，不创建虚拟 `task_id`。
+- 有副作用的操作建议使用唯一 `request_id`。只有重试同一次提交时才复用它。若返回 `submission_unknown`，先核实远程状态，避免重复执行。
+
+## 双向文件
+
+```bash
+uv run --locked a2a-mcp --url http://127.0.0.1:9011 --enable-files
+```
+
+1. 调用 `prepare_upload(filename="sales.csv")`。
+2. 客户端将原始字节用 HTTP PUT 发送到 `upload_url`，确认响应为 201。可使用 `curl -f --upload-file sales.csv "$UPLOAD_URL"`。
+3. 将返回的 `file` 对象放进 `send_message` 的 `files` 数组。需要取回产物时设置 `accept_files=true`，没有输入文件时也可单独设置。
+4. 任务结束时检查 `files`。每个 `ref` 可用 HTTP GET 下载，也可直接转给另一个有权访问该地址的 Agent。
+
+```json
+{
+  "message": "分析销售数据并生成报告",
+  "files": [{"name": "sales.csv", "ref": "https://agent.example.com/files/<download-token>"}],
+  "accept_files": true,
+  "request_id": "sales-report-01"
+}
+```
+
+跨设备时，不要把本地回环地址发给其他机器。请阅读[部署与文件交换说明](docs/operations.md)，了解 `--public-url`、独立凭证、共享目录和访问边界。
+
+## 开发与验证
+
+```bash
+uv sync --locked
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy
+uv run pytest -q
+uv build
+```
+
+测试使用本地 HTTP 服务，覆盖真实 A2A Adapter 与 MCP SDK、0.3 兼容报文、SSE 回退、断线与重试、权限校验、任务超时、跨实例文件引用与共享目录。查看[版本记录](CHANGELOG.md)和[运维说明](docs/operations.md)。

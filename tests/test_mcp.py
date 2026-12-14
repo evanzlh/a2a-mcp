@@ -2,14 +2,8 @@ import asyncio
 
 import httpx
 import pytest
-from conftest import Agent, gateway
+from conftest import Agent, call, gateway
 from mcp import Client
-
-
-async def call(client, name, **kwargs):
-    result = await client.call_tool(name, kwargs)
-    assert not result.is_error, result.content
-    return result.structured_content
 
 
 @pytest.mark.parametrize("mode", ["legacy", "auto"])

@@ -1,0 +1,109 @@
+# 部署与验收
+
+## 一个实例对应一个 Agent
+
+```bash
+uv run --locked a2a-mcp --url http://127.0.0.1:9011 --port 9000
+```
+
+- `--url` 可以是 A2A 基址，或以 `.json` 结尾的 Agent Card 完整地址。默认在基址后添加 `/.well-known/agent-card.json`。桥接器启动时取卡，更新能力后重启实例。
+- 支持 [A2A 1.0](https://a2a-protocol.org/latest/specification/) JSON-RPC 和官方 SDK 的 0.3 兼容绑定。桥接器保留卡上 JSON-RPC 路径，并固定使用配置中的协议、主机和端口，避免凭证被转发到卡里声明的其他主机。RPC 需要另一个入口时，显式指定可信 `--rpc-url`。桥接器直连上游，不跟随重定向或继承代理。
+- MCP 使用 [Streamable HTTP](https://modelcontextprotocol.io/specification/latest/basic/transports/streamable-http)，客户端地址为 `<base>/mcp`。不依赖 MCP Tasks、Webhook 或客户端反向监听。
+- 一台设备暴露多个 Agent 时，各用一个端口。客户端为每个 MCP 地址起一个容易区分的名称。
+- 先启动上游。桥接器退出不会关闭上游或主动取消已提交的远程工作。重启后可用原来的 `task_id` 查询，前提是上游仍保存该任务。
+
+## 远程接入
+
+建议在提供 Agent 的设备上运行桥接器。以下示例由同机 HTTPS 反向代理转发到回环地址。环境变量通过服务管理器或秘密管理工具注入。
+
+```bash
+# 需要 MCP_AUTH_TOKEN。若上游启用了鉴权，另设 A2A_AUTH_TOKEN。
+uv run --locked a2a-mcp \
+  --url http://127.0.0.1:9011 \
+  --host 127.0.0.1 --port 9000 \
+  --public-url https://agent.example.com \
+  --file-mode http --file-dir /srv/a2a-exchange
+```
+
+只需在客户端配置 `https://agent.example.com/mcp` 和请求头 `Authorization: Bearer <MCP_AUTH_TOKEN>`。客户端可能有独立的密钥管理设置。这个版本用预共享 Bearer Token，不提供 OAuth 登录或多租户隔离。两个方向的 Token 分别配置，MCP 请求头不会原样转发给 A2A。
+
+| 边界 | 部署要求 |
+|---|---|
+| 本地 | 默认监听 `127.0.0.1`，同机进程都可能调用。若设备上存在不受信任的本地进程，也应设置 `MCP_AUTH_TOKEN` |
+| 远程 | 监听非回环地址或声明非回环公共 URL 时，必须设置 `MCP_AUTH_TOKEN`。跨设备使用 HTTPS 或已保护的专用网络 |
+| 反向代理 | 同时转发 `/mcp` 和 `/files/*`，保留公共 Host。若公共 URL 带子路径，由代理剥离前缀。代理超时应长于等待窗口，上传限制应涵盖 multipart 开销 |
+| 文件授权 | URL 内含临时访问凭证，下载者无需 MCP Token。代理应停用文件路径的访问日志。监控、会话记录和提供方日志也可能留存这些 URL |
+| 权限隔离 | 同一实例视为一个信任域。需要隔离时应同时隔离桥接器、上游进程、工作目录和凭证 |
+
+直连局域网可使用 `--host 0.0.0.0`。开启文件交换并监听通配地址时，还要指定双方可达的 `--public-url`，例如 `http://192.168.1.10:9000`。只在受保护网络中使用明文 HTTP。配置的基址不含 `/mcp`。
+
+## 任务生命周期
+
+```text
+send_message ──┬─ Message ─────────────────────► completed
+               └─ Task ──► submitted / working ──┬─ completed / failed / canceled / rejected
+                             ▲                  └─ input_required / auth_required
+                             └────── 补充输入或完成上游授权 ───────┘
+```
+
+桥接器请求上游立即返回。只支持同步响应的上游可能保持阻塞，受 `--request-timeout` 限制。`get_task` 获取快照后优先使用 SSE 订阅，订阅不支持或中断时改用查询。终态再从上游读取完整产物，避免只返回最后一个增量。等待结束时若仍处于执行中，返回最近快照。需要再次调用工具才能获取之后的变化。
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `--max-concurrent` | 8 | 单实例待提交及已确认执行中的任务数上限。上传另有相同大小的并发限制 |
+| `--rate-limit` | 60 | 每分钟新提交次数，命中重放缓存不消耗次数 |
+| `--request-timeout` | 30 | 单次上游请求的超时秒数 |
+| `--task-timeout` | 600 | 对已确认仍在运行的任务，达到期限后尝试取消。也限制单次上传耗时 |
+| `--poll-interval` | 1 | 订阅不可用时的查询间隔秒数 |
+| `--request-ttl` | 3600 | `request_id` 重放窗口秒数，单实例最多缓存一万条记录 |
+
+**重试语义**。相同 `request_id` 与相同参数共用一次提交并重放原始响应。要读最新状态，请用 `get_task`。相同 ID 配不同参数会被拒绝。客户端断开时，进行中的提交仍可在原实例完成。若上游是否收到请求无法确认，会返回 `submission_unknown`，同一 ID 的重试也会得到这个错误。桥接器不会盲目重新发送。缓存和任务看护仅在进程内有效，上游是否用 `messageId` 去重由对方决定。重启、过期或多实例场景下不保证恰好一次执行。
+
+**容量边界**。看护协程定期确认上游状态，释放已完成或等待输入的任务占用。网络分区、上游拒绝取消、提交未确认或桥接器重启都可能使远程工作继续。执行环境还应自行设置资源上限。实例限流不能识别整条跨 Agent 调用链。
+
+## 文件交换
+
+文件功能默认关闭。开启后由同一个进程和端口提供 HTTP 文件路由。`--enable-files` 等价于 `--file-mode http`。
+
+| 地址 | 调用方 | 语义 |
+|---|---|---|
+| `PUT /files/uploads/{token}` | 客户端 | 按原始字节上传，成功一次后凭证失效 |
+| `POST /files/exchanges/{token}` | 上游 Agent | 每次用 multipart 表单字段 `file` 上传一个结果，允许多次上传 |
+| `GET /files/{token}` | 持有链接的调用方 | 下载指定文件。链接可在过期前转交给其他受信任 Agent |
+
+- 客户端不能只将个人电脑上的路径发给远端。先调用 `prepare_upload`，再用具备 HTTP 能力的工具上传。`expires_in` 指上传地址的剩余有效期上限，最长一小时。文件名只能是普通文件名。若声明了 `size`，上传的字节数必须一致。
+- `files` 可包含最多 64 个互不重名的输入。外部 HTTP(S) 引用原样交给 Agent，不由桥接器抓取。Agent 必须能访问相应 URL，并应自行约束允许访问的网络范围。可用两个独立实例分别发布和消费同一引用。
+- `accept_files=true` 为任务分配独立输出区。即使没有输入文件，也能要求对方回传结果。HTTP 模式会在 A2A 消息中附加本次任务的操作说明和上传 URL。等待补充输入期间保留同一交换区，观察到终态后关闭输出入口。上传要先于任务完成。文本指令无法保证每个 Agent 都会正确执行，请同时检查 `status`、`files` 和 `file_warnings`。
+- 上游原生支持文件时，可加 `--native-files`，将 HTTP 输入作为 A2A URL Part 传递。启用输出交换后，内联二进制结果会尝试存成可下载文件。原生 URL 产物保留上游地址。大文件优先使用 HTTP，内联二进制仍需要在 A2A 侧解析。
+- 未涉及文件的普通任务原样转发。无需调用单独的产物检索工具。
+
+### 共享目录
+
+当桥接器和提供方 Agent 可以看到同一绝对路径时，可以使用 POSIX 共享模式。
+
+```bash
+uv run --locked a2a-mcp --url http://127.0.0.1:9011 \
+  --file-mode shared --file-dir /srv/a2a-exchange
+```
+
+共享模式保留客户端 PUT 和 GET。桥接器把输入暂存到本次交换的 `input/`，将输入和 `output/` 路径写入提供方指令。只发布 `output/` 顶层的普通文件，跳过目录、符号链接和多重硬链接。确保提供方的沙箱允许读写这些路径。只向受信任的提供方开放共享区，私有存储目录应仅由桥接器管理。
+
+若客户端也可以访问共享目录，可将普通文件放入 `/srv/a2a-exchange/inbox/`，使用 `{"name":"x.csv","ref":"file:///srv/a2a-exchange/inbox/x.csv"}`。只接受这个目录的直接子文件。该 inbox 由操作者管理，文件不会自动删除。
+
+### 存储与清理
+
+- `--file-dir` 默认位于 `$XDG_STATE_HOME/a2a-mcp` 或 `~/.local/state/a2a-mcp`。共享模式需要显式指定。按上游 URL、端口和文件模式划分实例目录，单实例单写入进程。
+- `--file-ttl` 默认 86400 秒，从申请上传或创建交换区开始计算。过期后不能再下载。启动时及运行中定期清理。文件与任务关联使用本地 JSON 清单，同一路径和配置重启后可恢复。服务停止期间链接不可用。
+- `--max-file-size` 默认 100MB，`--storage-limit` 默认 1GB。尺寸后缀按 1024 进位。限额覆盖已发布的文件、共享输入副本和正在写入的文件内容。multipart 临时空间和上游写入的共享输出需另留磁盘余量，生产部署建议设置文件系统配额。
+
+## 故障定位
+
+| 现象 | 优先检查 |
+|---|---|
+| 进程启动失败 | 访问 `<A2A 基址>/.well-known/agent-card.json`，检查名称、JSON-RPC 接口和授权 |
+| MCP 返回 401 | 检查客户端 Bearer Token 与 `MCP_AUTH_TOKEN` |
+| 返回 403 或 421 | 检查 Host、Origin、`--public-url` 和代理是否保留主机头 |
+| 工具提示 A2A access denied | 检查服务进程的 `A2A_AUTH_TOKEN` 与上游配置 |
+| 文件上传返回 409 或 413 | 检查是否已使用凭证、声明大小、单文件和总容量限制 |
+| 文件链接返回 404 | 检查是否上传成功、任务是否封存、链接是否过期、路由是否指向原实例 |
+| 任务完成但未收到文件 | 检查是否启用了 `accept_files`、提供方的 HTTP 或共享目录能力，以及 `file_warnings` |

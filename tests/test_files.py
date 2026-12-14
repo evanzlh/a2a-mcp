@@ -6,9 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 from a2a.types.a2a_pb2 import Part
-from conftest import Agent, gateway
+from conftest import Agent, call, gateway
 from mcp import Client
-from test_mcp import call
 
 from a2a_mcp.config import Settings
 from a2a_mcp.files.store import FileStore

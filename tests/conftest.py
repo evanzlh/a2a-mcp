@@ -2,6 +2,7 @@ import asyncio
 import socket
 from contextlib import asynccontextmanager
 
+import pytest
 import uvicorn
 from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
 from a2a_adapter.base_adapter import AdapterMetadata
@@ -90,3 +91,19 @@ async def gateway(agent, **kwargs):
             )
             async with application(cfg) as app, serve(app, listener) as base:
                 yield base
+
+
+@pytest.fixture(autouse=True)
+def loopback_only(monkeypatch):
+    # MCP's HTTP client otherwise inherits proxy routing even on some loopback setups.
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(key, "localhost,127.0.0.1,::1")
+
+
+async def call(client, name, **kwargs):
+    result = await client.call_tool(name, kwargs)
+    assert not result.is_error, result.content
+    return result.structured_content
