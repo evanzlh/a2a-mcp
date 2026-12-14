@@ -16,7 +16,7 @@ from a2a.utils.errors import (
 from .files.exchange import FileRef, Transfers
 from .files.store import Exchange, FileStore
 from .limits import BridgeError, Limits, Result
-from .upstream import Reply, Upstream, render
+from .upstream import AuthenticationError, Reply, Upstream, render
 
 
 class Bridge:
@@ -92,6 +92,8 @@ class Bridge:
             try:
                 async with asyncio.timeout(self.cfg.request_timeout):
                     reply = await self.upstream.send(parts, context_id, task_id, request_id)
+            except AuthenticationError as exc:
+                raise BridgeError(str(exc)) from None
             except TaskNotFoundError:
                 raise BridgeError("Task not found or expired") from None
             except (InvalidParamsError, UnsupportedOperationError, ContentTypeNotSupportedError):
@@ -110,6 +112,8 @@ class Bridge:
     async def get(self, task_id: str, wait_seconds: int = 0) -> Result:
         try:
             reply = await self.upstream.get(task_id, wait_seconds)
+        except AuthenticationError as exc:
+            raise BridgeError(str(exc)) from None
         except TaskNotFoundError:
             self.limits.release(task_id)
             raise BridgeError("Task not found or expired") from None
@@ -123,6 +127,8 @@ class Bridge:
         try:
             async with asyncio.timeout(self.cfg.request_timeout):
                 reply = await self.upstream.cancel(task_id)
+        except AuthenticationError as exc:
+            raise BridgeError(str(exc)) from None
         except TaskNotFoundError:
             self.limits.release(task_id)
             raise BridgeError("Task not found or expired") from None

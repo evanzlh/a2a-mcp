@@ -23,6 +23,16 @@ RUNNING = {a2a.TASK_STATE_SUBMITTED, a2a.TASK_STATE_WORKING}
 INTERRUPTED = {a2a.TASK_STATE_INPUT_REQUIRED, a2a.TASK_STATE_AUTH_REQUIRED}
 
 
+class AuthenticationError(A2AError):
+    """Raised before RPC response parsing when the upstream rejects credentials."""
+
+
+async def _check_auth(response: httpx.Response) -> None:
+    if response.status_code in {401, 403}:
+        await response.aclose()
+        raise AuthenticationError("A2A access denied. Check A2A_AUTH_TOKEN.")
+
+
 def _endpoint(cfg: Settings, advertised: str) -> str:
     # The configured origin is the trust boundary for credentials. Cards often
     # advertise localhost, container DNS or 0.0.0.0 behind a reverse proxy.
@@ -39,7 +49,11 @@ def _endpoint(cfg: Settings, advertised: str) -> str:
 async def connect(cfg: Settings) -> AsyncIterator["Upstream"]:
     headers = {"Authorization": f"Bearer {cfg.a2a_token}"} if cfg.a2a_token else {}
     async with httpx.AsyncClient(
-        headers=headers, timeout=cfg.request_timeout, trust_env=False, follow_redirects=False
+        headers=headers,
+        timeout=cfg.request_timeout,
+        trust_env=False,
+        follow_redirects=False,
+        event_hooks={"response": [_check_auth]},
     ) as http:
         url = cfg.url.rstrip("/")
         if not url.endswith(".json"):

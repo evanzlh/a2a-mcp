@@ -65,16 +65,6 @@ async def _read(directory: Path, name: str) -> AsyncGenerator[bytes, None]:
             yield data
 
 
-def _copy_input(directory: Path, name: str, dest: Path, limit: int) -> None:
-    with os.fdopen(_open_regular(directory, name), "rb") as src, dest.open("xb") as dst:
-        remaining = limit
-        while data := src.read(CHUNK):
-            remaining -= len(data)
-            if remaining < 0:
-                raise BridgeError("Input exceeds max-file-size")
-            dst.write(data)
-
-
 async def _bytes(data: bytes) -> AsyncGenerator[bytes, None]:
     for offset in range(0, len(data), CHUNK):
         yield data[offset : offset + CHUNK]
@@ -105,10 +95,9 @@ class Transfers:
             ):
                 raise BridgeError("Local files must be named inputs in the configured shared inbox")
         if source and self.cfg.file_mode == "shared":
-            dest = self.store.shared / ex.key / "input" / file.name
             try:
-                await asyncio.to_thread(
-                    _copy_input, source.parent, source.name, dest, self.cfg.max_file_size
+                dest = await self.store.stage_input(
+                    ex, file.name, _read(source.parent, source.name)
                 )
             except OSError:
                 raise BridgeError(

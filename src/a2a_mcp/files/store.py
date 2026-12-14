@@ -63,6 +63,7 @@ class Exchange:
     task: str | None = None
     output: bool = False
     sealed: bool = False
+    input_size: int = 0
     warnings: list[str] = field(default_factory=list)
 
 
@@ -90,6 +91,7 @@ class FileStore:
         self.busy: set[str] = set()
         self.staged = 0
         self.used = sum(item.size or 0 for item in self.items.values())
+        self.used += sum(ex.input_size for ex in self.exchanges.values())
         self.sweep()
 
     def _load(self, prefix: str, cls: type[Record]) -> dict[str, Record]:
@@ -179,7 +181,42 @@ class FileStore:
             if item.exchange == ex.key and item.size is not None and item.expires > time.time()
         ]
 
-    async def write(self, item: Item, chunks: AsyncIterable[bytes]) -> None:
+    async def stage_input(self, ex: Exchange, name: str, chunks: AsyncIterable[bytes]) -> Path:
+        """Stage shared inputs with the same per-file and aggregate limits as uploads."""
+        target = self.shared / ex.key / "input" / name
+        # Exclusive creation also prevents reusing a previous turn's input name.
+        stream = await asyncio.to_thread(target.open, "xb")
+        size = 0
+        try:
+            with stream:
+                async for chunk in chunks:
+                    self._reserve(size, len(chunk))
+                    size += len(chunk)
+                    await asyncio.to_thread(stream.write, chunk)
+            if ex.expires <= time.time():
+                raise BridgeError("Exchange expired")
+            ex.input_size += size
+            try:
+                self.save(ex)
+            except OSError:
+                ex.input_size -= size
+                raise
+            self.used += size
+            return target
+        except BaseException:
+            await asyncio.to_thread(target.unlink, missing_ok=True)
+            raise
+        finally:
+            self.staged -= size
+
+    def _reserve(self, size: int, count: int) -> None:
+        if size + count > self.cfg.max_file_size:
+            raise BridgeError("File exceeds max-file-size")
+        if self.used + self.staged + count > self.cfg.storage_limit:
+            raise BridgeError("Storage limit exceeded")
+        self.staged += count
+
+    async def write(self, item: Item, chunks: AsyncIterable[bytes]) -> Item:
         """A complete, size-checked upload is published atomically. A failed PUT can retry."""
         if item.key in self.busy or item.size is not None:
             raise BridgeError("Upload already used")
@@ -193,12 +230,8 @@ class FileStore:
             with tempfile.NamedTemporaryFile(dir=self.private, delete=False) as stream:
                 tmp = Path(stream.name)
                 async for chunk in chunks:
-                    if size + len(chunk) > self.cfg.max_file_size:
-                        raise BridgeError("File exceeds max-file-size")
-                    if self.used + self.staged + len(chunk) > self.cfg.storage_limit:
-                        raise BridgeError("Storage limit exceeded")
+                    self._reserve(size, len(chunk))
                     size += len(chunk)
-                    self.staged += len(chunk)
                     digest.update(chunk)
                     await asyncio.to_thread(stream.write, chunk)
             if item.expected is not None and size != item.expected:
@@ -210,6 +243,7 @@ class FileStore:
                 if not ex or ex.sealed or ex.expires <= time.time():
                     raise BridgeError("Output exchange is closed")
             self._commit(tmp, item, size, digest.hexdigest())
+            return self.items[item.key]
         finally:
             self.staged -= size
             self.busy.discard(item.key)
@@ -243,6 +277,7 @@ class FileStore:
                 self._path(ex).unlink(missing_ok=True)
                 if self.cfg.file_mode == "shared":
                     shutil.rmtree(self.shared / ex.key, ignore_errors=True)
+                self.used -= ex.input_size
                 del self.exchanges[ex.key]
 
     async def cleanup(self) -> None:

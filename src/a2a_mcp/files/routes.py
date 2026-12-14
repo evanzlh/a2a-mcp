@@ -62,12 +62,10 @@ class FileRoutes:
                     item = next((i for i in self.store.items.values() if i.upload == key), None)
                     if not item or item.upload_until <= time.time():
                         raise HTTPException(404)
-                    await self.store.write(item, request.stream())
+                    item = await self.store.write(item, request.stream())
                 else:
                     item = await self._output(request, key)
-                return JSONResponse(
-                    self.store.link(self.store.items[item.key]), status_code=201, headers=HEADERS
-                )
+                return JSONResponse(self.store.link(item), status_code=201, headers=HEADERS)
         except BridgeError as exc:
             status = 413 if "exceed" in str(exc) else 409
             raise HTTPException(status, str(exc)) from None
@@ -105,7 +103,6 @@ class FileRoutes:
             if not isinstance(file, UploadFile) or not file.filename:
                 raise HTTPException(400, "Send one multipart file named file")
             item = Item(token(), validate_name(file.filename), ex.expires, exchange=key)
-            await self.store.write(item, _read_upload(file))
-            return item
+            return await self.store.write(item, _read_upload(file))
         finally:
             await data.close()

@@ -31,3 +31,17 @@ async def test_lifecycle(streaming):
         assert final["context_id"] == reply.context_id
         assert final["artifacts"][0]["parts"][0]["text"] == "Got hold"
         assert agent.calls == ["hold"]
+
+
+async def test_bad_upstream_token_is_not_an_unknown_submission():
+    from a2a_mcp.bridge import Bridge
+    from a2a_mcp.limits import BridgeError
+
+    async with (
+        serve(upstream_app(Agent(), auth_token="upstream-secret")) as url,
+        connect(Settings(url, a2a_token="wrong")) as upstream,
+    ):
+        bridge = Bridge(upstream)
+        with pytest.raises(BridgeError, match="A2A_AUTH_TOKEN"):
+            await bridge.send("hello")
+        await bridge.close()

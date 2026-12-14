@@ -225,3 +225,22 @@ async def test_inbox(tmp_path):
                 {"message": "read", "files": [{"name": bad.name, "ref": bad.as_uri()}]},
             )
         ).is_error
+
+
+async def test_staged_inputs_count_toward_quota(tmp_path):
+    store = FileStore(
+        Settings("http://localhost:9", file_dir=tmp_path, file_mode="shared", storage_limit=5)
+    )
+    ex = store.new_exchange(False)
+
+    async def chunks():
+        yield b"abc"
+
+    await store.stage_input(ex, "a", chunks())
+    with pytest.raises(BridgeError, match="Storage limit"):
+        await store.stage_input(ex, "b", chunks())
+    recovered = FileStore(store.cfg)
+    assert recovered.used == 3
+    recovered.exchanges[ex.key].expires = 0
+    recovered.sweep()
+    assert recovered.used == 0
