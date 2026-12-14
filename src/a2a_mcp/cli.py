@@ -5,7 +5,10 @@ import asyncio
 import logging
 import os
 import re
+import signal
 import sys
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import uvicorn
@@ -14,6 +17,7 @@ from httpx import HTTPError
 
 from . import __version__
 from .config import Settings
+from .local import DRIVERS, LocalAgent
 from .server import application
 
 
@@ -27,11 +31,28 @@ def byte_count(value: str) -> int:
 def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
-        description="Expose one A2A agent at /mcp.",
-        epilog="Use MCP_AUTH_TOKEN for inbound access and A2A_AUTH_TOKEN for the upstream.",
+        description="Expose one local CLI agent or an existing A2A server at /mcp.",
+        usage="%(prog)s (AGENT | --url URL) [options] [-- AGENT_OPTIONS...]",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  a2a-mcp codex --port 8011 --cwd ./project
+  a2a-mcp claude --port 8010 -- --model sonnet
+  a2a-mcp --url http://127.0.0.1:9011 --port 8011
+
+Pass native agent options after --. Use MCP_AUTH_TOKEN for inbound access
+and A2A_AUTH_TOKEN for an external upstream only.""",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--url", required=True, help="A2A base URL or full Agent Card JSON URL")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("agent", nargs="?", choices=tuple(DRIVERS), help="Managed local agent")
+    source.add_argument("--url", help="Existing A2A base URL or full Agent Card JSON URL")
+    local = parser.add_argument_group("managed local agent")
+    local.add_argument(
+        "--cwd", type=Path, help="Agent working directory (default: current directory)"
+    )
+    local.add_argument("--executable", help="Agent executable path or command name")
+    local.add_argument("--name", help="Agent Card name (default: product and directory)")
     parser.add_argument("--rpc-url", help="Override the A2A JSON-RPC endpoint")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9000)
@@ -73,20 +94,57 @@ def parse_args(argv: list[str] | None = None) -> Settings:
     files.add_argument(
         "--native-files", action="store_true", help="Send HTTP inputs as A2A URL Parts"
     )
-    args = parser.parse_args(argv)
+    values = sys.argv[1:] if argv is None else argv
+    separator = values.index("--") if "--" in values else len(values)
+    args = vars(parser.parse_args(values[:separator]))
+    kind = args.pop("agent")
+    cwd = args.pop("cwd")
+    executable = args.pop("executable")
+    name = args.pop("name")
     try:
+        agent = None
+        if kind:
+            if args["rpc_url"]:
+                parser.error("--rpc-url requires --url")
+            if args["native_files"]:
+                parser.error(
+                    "--native-files requires --url. Local agents receive file instructions in text."
+                )
+            agent = LocalAgent.from_args(
+                parser, kind, cwd, executable, name, values[separator + 1 :]
+            )
+            args["url"] = agent.url
+        elif any(value is not None for value in (cwd, executable, name)) or separator < len(values):
+            parser.error("--cwd, --executable, --name and native arguments require a local agent")
         return Settings(
-            **vars(args),
+            **args,
+            agent=agent,
             mcp_token=os.getenv("MCP_AUTH_TOKEN"),
-            a2a_token=os.getenv("A2A_AUTH_TOKEN"),
+            a2a_token=None if agent else os.getenv("A2A_AUTH_TOKEN"),
         )
     except ValueError as exc:
         parser.error(str(exc))
 
 
+class _LocalServer(uvicorn.Server):
+    @contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # Uvicorn normally re-raises SIGTERM before the outer application context
+        # can close a managed adapter. Restore handlers without re-raising here.
+        with ExitStack() as stack:
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+                signals.append(signal.SIGHUP)
+            for sig in signals:
+                previous = signal.signal(sig, self.handle_exit)
+                stack.callback(signal.signal, sig, previous)
+            yield
+
+
 async def run(cfg: Settings) -> None:
     async with application(cfg) as app:
-        server = uvicorn.Server(
+        server_type = _LocalServer if cfg.agent else uvicorn.Server
+        server = server_type(
             uvicorn.Config(
                 app,
                 host=cfg.host,
@@ -94,9 +152,11 @@ async def run(cfg: Settings) -> None:
                 access_log=False,
                 ws="none",
                 proxy_headers=False,
-                timeout_graceful_shutdown=10,
+                timeout_graceful_shutdown=2 if cfg.agent else 10,
             )
         )
+        if cfg.agent:
+            print(f"Local agent: {cfg.agent.name} in {cfg.agent.cwd}", file=sys.stderr)
         print(f"MCP endpoint: {cfg.base_url}/mcp", file=sys.stderr, flush=True)
         await server.serve()
         if not server.started:
@@ -111,6 +171,8 @@ def main() -> None:
     except KeyboardInterrupt:
         return
     except (OSError, ValueError, TimeoutError, A2AError, HTTPError) as exc:
+        if cfg.agent:
+            raise SystemExit(f"Could not start local {cfg.agent.kind}: {exc}") from None
         raise SystemExit(
             f"Startup failed ({type(exc).__name__}). Check the A2A URL, Agent Card, "
             "JSON-RPC support and credentials."

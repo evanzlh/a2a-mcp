@@ -78,6 +78,8 @@ class FileStore:
             or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "a2a-mcp"
         )
         identity = f"{cfg.url}|{cfg.port}|{cfg.file_mode}"
+        if cfg.agent:
+            identity += f"|{cfg.agent.cwd}"
         self.root = root.expanduser().resolve() / hashlib.sha256(identity.encode()).hexdigest()[:16]
         self.private = self.root / "private"
         self.shared = self.root / "shared"

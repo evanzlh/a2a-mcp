@@ -28,9 +28,10 @@ wheels = [
 
 [[package]]
 name = "a2a-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
+    { name = "a2a-adapter" },
     { name = "a2a-sdk" },
     { name = "httpx" },
     { name = "mcp" },
@@ -43,7 +44,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "a2a-adapter" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -53,6 +53,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "a2a-adapter", specifier = "==0.4.9" },
     { name = "a2a-sdk", specifier = ">=1.4.1,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=2.3,<3" },
@@ -65,7 +66,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "a2a-adapter", specifier = "==0.4.9" },
     { name = "mypy", specifier = ">=1.17" },
     { name = "pytest", specifier = ">=8.4" },
     { name = "pytest-asyncio", specifier = ">=1" },

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from .local import LocalAgent
+
 
 def check_url(url: str, *, query: bool = False) -> None:
     parts = urlsplit(url)
@@ -56,8 +58,11 @@ class Settings:
     max_file_size: int = 100 * 1024**2
     storage_limit: int = 1024**3
     native_files: bool = False
+    agent: LocalAgent | None = None
 
     def __post_init__(self) -> None:
+        if self.agent and (self.url != self.agent.url or self.rpc_url or self.a2a_token):
+            raise ValueError("Local agents cannot use an external A2A endpoint or credentials")
         for url in [self.url, self.public_url, self.rpc_url]:
             if url is not None:
                 check_url(url)

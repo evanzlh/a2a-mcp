@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from copy import deepcopy
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -48,13 +48,18 @@ def _endpoint(cfg: Settings, advertised: str) -> str:
 @asynccontextmanager
 async def connect(cfg: Settings) -> AsyncIterator["Upstream"]:
     headers = {"Authorization": f"Bearer {cfg.a2a_token}"} if cfg.a2a_token else {}
-    async with httpx.AsyncClient(
-        headers=headers,
-        timeout=cfg.request_timeout,
-        trust_env=False,
-        follow_redirects=False,
-        event_hooks={"response": [_check_auth]},
-    ) as http:
+    local = cfg.agent.transport(cfg.task_timeout, cfg.description) if cfg.agent else nullcontext()
+    async with (
+        local as transport,
+        httpx.AsyncClient(
+            transport=transport,
+            headers=headers,
+            timeout=cfg.request_timeout,
+            trust_env=False,
+            follow_redirects=False,
+            event_hooks={"response": [_check_auth]},
+        ) as http,
+    ):
         url = cfg.url.rstrip("/")
         if not url.endswith(".json"):
             url += AGENT_CARD_WELL_KNOWN_PATH
@@ -78,7 +83,10 @@ async def connect(cfg: Settings) -> AsyncIterator["Upstream"]:
             return ClientFactory(config).create(card)
 
         async with client(False) as rpc, client(True) as events:
-            yield Upstream(cfg, raw, rpc, events, bool(card.capabilities.streaming))
+            # HTTPX buffers ASGI response bodies. Poll local tasks to avoid buffering
+            # an entire SSE stream or hanging when a task pauses for input.
+            streaming = transport is None and bool(card.capabilities.streaming)
+            yield Upstream(cfg, raw, rpc, events, streaming)
 
 
 class Upstream:
