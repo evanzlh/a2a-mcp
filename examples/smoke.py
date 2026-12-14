@@ -1,0 +1,109 @@
+"""Start a real adapter and CLI, exercise the MCP client, then tear both down."""
+
+import argparse
+import asyncio
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import httpx
+from mcp import Client
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def process(*command):
+    env = {k: v for k, v in os.environ.items() if k not in {"MCP_AUTH_TOKEN", "A2A_AUTH_TOKEN"}}
+    env["no_proxy"] = env["NO_PROXY"] = "localhost,127.0.0.1"
+    with subprocess.Popen(command, env=env) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+async def ready(proc, port):
+    async with asyncio.timeout(15):
+        while proc.poll() is None:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                await asyncio.sleep(0.05)
+            else:
+                writer.close()
+                await writer.wait_closed()
+                return
+        raise RuntimeError(f"Server exited with code {proc.returncode}")
+
+
+async def check(port):
+    async with Client(f"http://127.0.0.1:{port}/mcp") as client:
+
+        async def call(tool, **params):
+            result = await client.call_tool(tool, params)
+            if result.is_error:
+                raise RuntimeError(result.content)
+            return result.structured_content
+
+        assert (await call("get_agent_card"))["name"] == "Postcard"
+        submitted = await call(
+            "send_message", message="postcard", accept_files=True, request_id="demo-1"
+        )
+        task = submitted["task_id"]
+        pause = await call("get_task", task_id=task, wait_seconds=5)
+        assert pause["status"] == "input_required", pause
+        print(pause["message"])
+        await call("send_message", message="Shanghai", task_id=task, request_id="demo-2")
+        final = await call("get_task", task_id=task, wait_seconds=5)
+        assert final["status"] == "completed", final
+        async with httpx.AsyncClient(trust_env=False) as http:
+            file = final["files"][0]
+            download = await http.get(file["ref"])
+            assert download.raise_for_status().text == "Greetings from Shanghai!"
+            print(f"{file['name']} — {download.text}")
+
+
+async def main(executable):
+    upstream = free_port()
+    with process(
+        sys.executable, str(Path(__file__).with_name("demo_agent.py")), "--port", str(upstream)
+    ) as provider:
+        await ready(provider, upstream)
+        port = free_port()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            process(
+                executable,
+                "--url",
+                f"http://127.0.0.1:{upstream}",
+                "--port",
+                str(port),
+                "--enable-files",
+                "--file-dir",
+                root,
+            ) as bridge,
+        ):
+            await ready(bridge, port)
+            await check(port)
+    print("PASS: A2A -> MCP, multi-turn task and file download")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--executable", default="a2a-mcp")
+    os.environ["no_proxy"] = os.environ["NO_PROXY"] = "localhost,127.0.0.1"
+    asyncio.run(main(parser.parse_args().executable))
