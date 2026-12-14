@@ -1,6 +1,31 @@
 # 部署与验收
 
-## 一个实例对应一个 Agent
+## 本地模式
+
+```bash
+a2a-mcp codex --port 8011 --cwd /path/to/project
+a2a-mcp claude --port 8010 --cwd /path/to/project --name "Review" --description "审查当前项目"
+a2a-mcp codex --port 8012 --executable /path/to/codex -- --model MODEL_ID
+```
+
+每行是一个独立示例。仅向受信任的调用方开放本地模式，Agent 将以服务进程的账户权限、指定工作目录及自身配置执行任务。启动前自行完成登录。启动时只检查可执行文件和工作目录，首次委派任务时才会真正调用 Agent。
+
+| 位置参数 | 默认可执行文件 |
+|---|---|
+| `codex` | `codex` |
+| `claude` | `claude` |
+| `pi` | `pi`，可用 `A2A_PI_COMMAND` 指定命令 |
+| `omp` | `omp`，可用 `A2A_OMP_COMMAND` 指定命令 |
+| `openclaw` | `openclaw` |
+| `antigravity` | `agy` |
+
+- `--cwd` 默认为启动目录。`--executable` 指定可执行文件名或路径，优先于默认值和命令环境变量。`--name` 设置显示名，默认采用产品与项目目录名。
+- `--` 之前是桥接器参数，之后是 Agent 原生参数，逐个传递。适配器保留输出格式、会话恢复等参数。`--task-timeout` 同时传给本地适配器。
+- 进程内通过 `a2a-adapter` 和 ASGI 调用 A2A JSON-RPC。卡中以 `.a2a.invalid` 结尾的主机是内部标识，不对外监听。外部只使用 `/mcp` 和可选的 `/files/*`。本地长轮询通过快照查询实现，避免进程内 HTTP 传输缓冲 SSE。
+- 本地模式忽略 `A2A_AUTH_TOKEN`。自动清空传给 Agent 的两个桥接认证变量。`MCP_AUTH_TOKEN` 仍控制外部访问。CLI 模式通过文本说明交换文件，可以使用 `--enable-files` 或 `--file-mode shared --file-dir ...`。`--native-files` 和 `--rpc-url` 仅适用于外部上游。
+- 停止本地服务会关闭适配器和它管理的子进程。重启会丢失进程内的 A2A 任务记录，底层会话能否恢复取决于具体适配器。避免让 Agent 在自身工具配置中调用自己的地址。
+
+## 外部 A2A 模式
 
 ```bash
 uv run --locked a2a-mcp --url http://127.0.0.1:9011 --port 9000
@@ -10,7 +35,7 @@ uv run --locked a2a-mcp --url http://127.0.0.1:9011 --port 9000
 - 支持 [A2A 1.0](https://a2a-protocol.org/latest/specification/) JSON-RPC 和官方 SDK 的 0.3 兼容绑定。桥接器保留卡上 JSON-RPC 路径，并固定使用配置中的协议、主机和端口，避免凭证被转发到卡里声明的其他主机。RPC 需要另一个入口时，显式指定可信 `--rpc-url`。桥接器直连上游，不跟随重定向或继承代理。
 - MCP 使用 [Streamable HTTP](https://modelcontextprotocol.io/specification/latest/basic/transports/streamable-http)，客户端地址为 `<base>/mcp`。不依赖 MCP Tasks、Webhook 或客户端反向监听。
 - 一台设备暴露多个 Agent 时，各用一个端口。客户端为每个 MCP 地址起一个容易区分的名称。
-- 先启动上游。桥接器退出不会关闭上游或主动取消已提交的远程工作。重启后可用原来的 `task_id` 查询，前提是上游仍保存该任务。
+- 使用 `--url` 时先启动上游。桥接器退出不会关闭上游或主动取消已提交的远程工作。重启后可用原来的 `task_id` 查询，前提是上游仍保存该任务。
 
 ## 远程接入
 
@@ -92,7 +117,7 @@ uv run --locked a2a-mcp --url http://127.0.0.1:9011 \
 
 ### 存储与清理
 
-- `--file-dir` 默认位于 `$XDG_STATE_HOME/a2a-mcp` 或 `~/.local/state/a2a-mcp`。共享模式需要显式指定。按上游 URL、端口和文件模式划分实例目录，单实例单写入进程。
+- `--file-dir` 默认位于 `$XDG_STATE_HOME/a2a-mcp` 或 `~/.local/state/a2a-mcp`。共享模式需要显式指定。按上游 URL、端口和文件模式划分实例目录，本地模式还区分工作目录，单实例单写入进程。
 - `--file-ttl` 默认 86400 秒，从申请上传或创建交换区开始计算。过期后不能再下载。启动时及运行中定期清理。文件与任务关联使用本地 JSON 清单，同一路径和配置重启后可恢复。服务停止期间链接不可用。
 - `--max-file-size` 默认 100MB，`--storage-limit` 默认 1GB。尺寸后缀按 1024 进位。限额覆盖已发布的文件、共享输入副本和正在写入的文件内容。multipart 临时空间和上游写入的共享输出需另留磁盘余量，生产部署建议设置文件系统配额。
 

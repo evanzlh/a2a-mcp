@@ -1,6 +1,6 @@
 # a2a-mcp
 
-将一个已有的 A2A Agent 接到一个 MCP 地址。客户端只需要支持 Streamable HTTP 和普通 MCP Tools，就可以委派任务、等待结果、补充输入和取消任务。每个实例只连接一个 Agent，客户端自行管理多个 MCP 地址。
+一条命令把本地 Agent 或已有的 A2A 服务接到一个 MCP 地址。客户端只需要支持 Streamable HTTP 和普通 MCP Tools，就可以委派任务、等待结果、补充输入和取消任务。每个实例只连接一个 Agent，客户端自行管理多个 MCP 地址。
 
 ```text
 MCP Client ─── /mcp ───► a2a-mcp ─── JSON-RPC ──► A2A Server ──► Agent
@@ -8,9 +8,26 @@ MCP Client ─── /mcp ───► a2a-mcp ─── JSON-RPC ──► A2A 
                          临时文件 ◄── HTTP 或共享目录 ──┘
 ```
 
+## 直接启动本地 Agent
+
+需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。在本仓库根目录安装一次，随后在目标项目目录中任选一条命令。每条命令启动一个服务。
+
+```bash
+uv tool install .
+```
+
+```bash
+a2a-mcp codex --port 8011
+a2a-mcp claude --port 8010
+```
+
+把 `http://127.0.0.1:8011/mcp` 或 `http://127.0.0.1:8010/mcp` 填入调用方。服务内置 `a2a-adapter`，只监听 MCP 端口。按 Ctrl+C 停止服务和托管的 Agent。对应的 Agent CLI 需要提前安装并登录。
+
+也可以直接在本仓库用 `uv run --locked a2a-mcp codex --port 8011 --cwd /path/to/project`。省略 `--cwd` 时使用当前工作目录。支持 `codex`、`claude`、`pi`、`omp`、`openclaw` 和 `antigravity`。更多参数见[本地模式说明](docs/operations.md#本地模式)。
+
 ## 一分钟验收
 
-需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。在项目根目录运行下面的命令。首次执行需要下载依赖。
+在项目根目录运行下面的命令。首次执行需要下载依赖。
 
 ```bash
 uv run --locked python examples/smoke.py
@@ -24,9 +41,9 @@ postcard.txt — Greetings from Shanghai!
 PASS: A2A -> MCP, multi-turn task and file download
 ```
 
-## 接入自己的 Agent
+## 接入已有 A2A 服务
 
-假设 A2A Server 已在 `http://127.0.0.1:9011` 运行。尚无上游时，可以在另一个终端运行 `uv run --locked python examples/demo_agent.py`。如果已配置 Codex，也可以在目标项目中运行 `a2a-adapter codex --port 9011`。
+假设 A2A Server 已在 `http://127.0.0.1:9011` 运行。尚无上游时，可以在另一个终端运行 `uv run --locked python examples/demo_agent.py`。
 
 ```bash
 uv run --locked a2a-mcp --url http://127.0.0.1:9011
@@ -45,16 +62,11 @@ uv run --locked a2a-mcp --url http://127.0.0.1:9011
 }
 ```
 
-如需脱离项目目录运行，可以从本地源码安装。运行时无需安装 `a2a-adapter`。
-
-```bash
-uv tool install .
-a2a-mcp --url http://127.0.0.1:9011 --port 9000
-```
+已安装命令时可以直接运行 `a2a-mcp --url http://127.0.0.1:9011`。外部服务的生命周期由部署方管理。
 
 ## 工具契约
 
-启动时桥接器读取 Agent Card。`send_message` 的工具描述和 Server Instructions 包含 Agent 名称和简短描述。`--description` 可以替换短描述。Skill、示例等完整信息通过 `get_agent_card` 读取。宿主自行决定何时将工具定义加载到模型上下文。
+启动时桥接器读取 Agent Card。`send_message` 的工具描述和 Server Instructions 包含 Agent 名称和简短描述。`--description` 可以替换短描述，本地模式下也会更新 Agent Card。Skill、示例等完整信息通过 `get_agent_card` 读取。宿主自行决定何时将工具定义加载到模型上下文。
 
 | 工具 | 用途 |
 |---|---|
