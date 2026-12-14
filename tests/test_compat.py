@@ -171,3 +171,37 @@ async def test_one_second_wait_refreshes_snapshot_before_deadline():
 
     async with serve(rpc_app(respond)) as url, connect(Settings(url)) as upstream:
         assert (await upstream.get("t1", 1)).status.state == a2a.TASK_STATE_COMPLETED
+
+
+async def test_legacy_task_via_real_adapter_binding():
+    from conftest import Agent, upstream_app
+
+    agent = Agent()
+    app = upstream_app(agent)
+
+    async def legacy_card(request):
+        return JSONResponse(
+            {
+                "name": "Legacy Agent",
+                "description": "Test 0.3",
+                "url": "/",
+                "preferredTransport": "JSONRPC",
+                "protocolVersion": "0.3.0",
+                "capabilities": {"streaming": False},
+            }
+        )
+
+    app.routes.insert(0, Route("/legacy.json", legacy_card))
+    async with (
+        serve(app) as url,
+        connect(Settings(url + "/legacy.json", poll_interval=0.05)) as upstream,
+    ):
+        async with asyncio.timeout(3):
+            task = await upstream.send([a2a.Part(text="hold")], None, None, "legacy-1")
+            await agent.started.wait()
+            snapshot = await upstream.get(task.id)
+            assert snapshot.status.state == a2a.TASK_STATE_WORKING
+            agent.release.set()
+            result = await upstream.get(task.id, 1)
+            assert result.status.state == a2a.TASK_STATE_COMPLETED
+            assert result.artifacts[0].parts[0].text == "Got hold"
