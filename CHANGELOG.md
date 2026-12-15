@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.7.0 · 2026-12-15
+
+- 新增 [SSH 反向隧道](docs/operations.md#ssh-反向隧道)。在提供方指定 `--ssh-reverse user@server`，远端客户端即可通过回环地址访问服务。可用 `--ssh-remote-port` 指定远端端口，默认与本地相同。
+- 复用系统 OpenSSH，要求设置 `MCP_AUTH_TOKEN`。首次绑定失败会报告错误，已建立的隧道断开后自动重连，停止服务时关闭隧道。
+- 支持不同端口下的文件上传、下载和任务查询。保留本机或外部 A2A 提供方可访问的文件地址。MCP 工具参数不变。
+
 ## 0.6.0 · 2026-12-15
 
 - 新增服务端启动参数 `--permission-mode default|yolo`，`--yolo` 用于免人工审批执行。默认保留原有配置。支持 Codex、Claude Code、Antigravity、omp、DSH 和已声明隔离环境的 CodeBuddy，详见[权限模式](docs/operations.md#权限模式)。
