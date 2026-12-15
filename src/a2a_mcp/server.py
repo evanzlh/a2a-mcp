@@ -125,8 +125,12 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         return CallToolResult(content=[TextContent(text=text)], structured_content=result)
 
     # Clients can preload just this zero-argument tool as a compact capability index.
+    card_description = summary
+    if bridge.transfers:
+        card_description += " Supports file inputs and outputs via managed file exchange."
+
     @server.tool(
-        description=f"{summary}\nRead the Markdown guide if needed. Delegate via send_message.",
+        description=f"{card_description}\nRead the Markdown guide if needed. Delegate via send_message.",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     )
     async def get_agent_card() -> Annotated[CallToolResult, AgentProfile]:
@@ -146,8 +150,8 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
 
         @server.tool(
             description=(
-                "Prepare one upload. PUT the raw bytes with HTTP to upload_url before passing file "
-                "to send_message. The URLs are temporary access credentials."
+                "Prepare one upload using the filename without directories. "
+                "The returned URLs are temporary access credentials."
             )
         )
         async def prepare_upload(
@@ -161,8 +165,10 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         @server.tool(
             name="send_message",
             description=send_description
-            + " For local inputs call prepare_upload, PUT, then pass the file refs. "
-            "Set accept_files=true to receive output file URLs.",
+            + " For each local file, call prepare_upload, use HTTP PUT, then pass the file "
+            "reference in files. Do not inline large file contents or send local filesystem "
+            "paths. If upload fails, report it without pasting the file. "
+            "Set accept_files=true when requesting file deliverables.",
         )
         async def send_with_files(
             ctx: ToolContext,

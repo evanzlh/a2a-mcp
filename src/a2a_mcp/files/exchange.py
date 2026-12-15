@@ -258,6 +258,10 @@ class Transfers:
                 )
         if refs:
             result["files"] = refs
+            result["instructions"] = (
+                "Download requested outputs from trusted files[].ref URLs using HTTP GET "
+                "and save them to the requested local destination. Do not send MCP credentials."
+            )
         elif ex and ex.output:
             result.setdefault("file_warnings", []).append("No files were delivered for this task")
 

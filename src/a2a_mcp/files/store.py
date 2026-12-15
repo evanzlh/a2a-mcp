@@ -169,7 +169,11 @@ class FileStore:
             "upload_url": f"{base_url or self.cfg.base_url}/files/uploads/{item.upload}",
             "file": self.link(item, base_url),
             "expires_in": seconds,
-            "instructions": "HTTP PUT the raw file to upload_url once. After success pass file in send_message.files.",
+            "instructions": (
+                "Use HTTP PUT to send the raw file bytes to the single-use upload_url. "
+                "After HTTP 201, include this file object in send_message.files. "
+                "Keep both URLs private."
+            ),
         }
 
     def for_task(self, task_id: str | None) -> Exchange | None:

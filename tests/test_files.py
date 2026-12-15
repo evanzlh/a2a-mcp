@@ -40,6 +40,32 @@ class FileAgent(Agent):
         return "ready"
 
 
+@pytest.mark.parametrize("mode", ["off", "http", "shared"])
+async def test_file_discovery_and_submission_guidance(tmp_path, mode):
+    async with (
+        gateway(Agent(), file_mode=mode, file_dir=tmp_path, instructions="Private guide") as url,
+        Client(url + "/mcp") as client,
+    ):
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        card = tools["get_agent_card"].description
+        send = tools["send_message"].description
+        assert "Bridge Test — Answer test questions" in card
+        assert "Private guide" not in str(tools) + client.instructions
+        assert (await call(client, "get_agent_card"))["instructions"] == "Private guide"
+        assert "HTTP GET" not in str(tools)
+        if mode == "off":
+            assert "file" not in card.lower() and "file" not in send.lower()
+            assert "prepare_upload" not in tools
+            assert "files" not in tools["send_message"].input_schema["properties"]
+            return
+        assert "Supports file inputs and outputs via managed file exchange." in card
+        assert "prepare_upload" not in card
+        assert "prepare_upload" in send and "file reference" in send
+        assert "Do not inline large file contents or send local filesystem paths" in send
+        assert "without pasting the file" in send
+        assert "accept_files=true" in send
+
+
 @pytest.mark.parametrize("mode", ["http", "shared"])
 async def test_roundtrip(tmp_path, mode):
     agent = FileAgent()
@@ -48,10 +74,10 @@ async def test_roundtrip(tmp_path, mode):
         httpx.AsyncClient(trust_env=False) as h,
         Client(url + "/mcp") as c,
     ):
-        tools = {t.name for t in (await c.list_tools()).tools}
-        assert "prepare_upload" in tools
         payload = b"test\x00data"
         p = await call(c, "prepare_upload", filename="数据.csv", size=len(payload))
+        for step in ("HTTP PUT", "raw file bytes", "upload_url", "HTTP 201", "send_message.files"):
+            assert step in p["instructions"]
         assert (await h.get(p["file"]["ref"])).status_code == 404
         assert (await h.put(p["upload_url"], content=b"short")).status_code == 409
         ok = await h.put(p["upload_url"], content=payload)
@@ -66,8 +92,14 @@ async def test_roundtrip(tmp_path, mode):
             "request_id": "op1",
         }
         res = await call(c, "send_message", **args)
+        assert "instructions" not in res
         assert await call(c, "send_message", **args) == res
-        answer = await call(c, "get_task", task_id=res["task_id"], wait_seconds=3)
+        reply = await c.call_tool("get_task", {"task_id": res["task_id"], "wait_seconds": 3})
+        assert not reply.is_error
+        answer = reply.structured_content
+        assert json.loads(reply.content[0].text) == answer
+        for step in ("files[].ref", "HTTP GET", "local destination"):
+            assert step in answer["instructions"]
         assert answer["message"] == "ready", answer
         assert sorted(f["name"] for f in answer["files"]) == ["b.csv", "report.txt"]
         for f in answer["files"]:
@@ -81,7 +113,8 @@ async def test_roundtrip(tmp_path, mode):
         repeated = await call(c, "get_task", task_id=res["task_id"])
         assert repeated == answer
         plain = await call(c, "send_message", message="no files")
-        await call(c, "get_task", task_id=plain["task_id"], wait_seconds=2)
+        text = await call(c, "get_task", task_id=plain["task_id"], wait_seconds=2)
+        assert "instructions" not in text
         assert agent.calls[0].startswith("process")
         assert agent.calls[1:] == ["no files"]
 
@@ -101,6 +134,7 @@ async def test_native(tmp_path):
         )
         answer = await call(c, "get_task", task_id=res["task_id"], wait_seconds=3)
         assert answer["status"] == "completed", answer
+        assert "HTTP GET" in answer["instructions"]
         assert "raw" not in answer["artifacts"][0]["parts"][1]
         assert (await h.get(answer["files"][0]["ref"])).content == b"native bytes"
 
@@ -198,6 +232,7 @@ async def test_unpolled_task_closes_upload(tmp_path):
                 await asyncio.sleep(0.1)
         task = await call(client, "get_task", task_id=sent["task_id"])
         assert task["status"] == "completed" and "file_warnings" in task
+        assert "instructions" not in task
 
 
 async def test_inbox(tmp_path):

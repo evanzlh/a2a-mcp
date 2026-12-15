@@ -67,6 +67,31 @@ async def test_direct_message(legacy):
         await bridge.close()
 
 
+async def test_direct_file_message_includes_download_guidance(tmp_path):
+    link = "https://example.com/result.csv"
+
+    async def respond(method, params):
+        message = {
+            "role": "ROLE_AGENT",
+            "messageId": "m1",
+            "parts": [{"url": link, "filename": "result.csv"}],
+        }
+        return {"result": {"message": message}}
+
+    async with (
+        serve(rpc_app(respond)) as url,
+        connect(Settings(url, file_mode="http", file_dir=tmp_path)) as upstream,
+    ):
+        bridge = Bridge(upstream)
+        try:
+            reply = await bridge.send("Get the report")
+            assert reply["status"] == "completed" and "task_id" not in reply
+            assert reply["files"][0]["ref"] == link
+            assert "HTTP GET" in reply["instructions"] and link not in reply["instructions"]
+        finally:
+            await bridge.close()
+
+
 async def test_unconfirmed_submission_never_retried():
     calls = []
 
