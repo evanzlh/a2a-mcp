@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.6.0 · 2026-12-15
+
+- 新增服务端启动参数 `--permission-mode default|yolo`，`--yolo` 用于免人工审批执行。默认保留原有配置。支持 Codex、Claude Code、Antigravity、omp、DSH 和已声明隔离环境的 CodeBuddy，详见[权限模式](docs/operations.md#权限模式)。
+- DSH 按权限模式分开保存会话，切回默认模式时不会恢复由 `--yolo` 创建的高权限会话。Codex 与 DSH 的 YOLO 模式还会关闭各自的命令沙箱。
+- 服务启动时提示 YOLO 风险。对不支持的 Agent、冲突的原生参数和外部 A2A 服务给出启动错误。MCP 协议、鉴权和工具参数保持不变。
+
 ## 0.5.0 · 2026-12-15
 
 - 新增 `a2a-mcp codebuddy`，支持腾讯 CodeBuddy CLI 的 `codebuddy` 和 `cbc` 命令。按会话保存恢复标识，只公开最终答复，恢复失败时不自动重发任务。

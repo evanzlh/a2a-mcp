@@ -35,6 +35,16 @@ a2a-mcp dsh --port 8013
 
 其他入口包括 `pi`、`omp`、`openclaw` 和 `antigravity`。各 Agent 的参数、会话和权限说明见[本地模式](docs/operations.md#本地模式)。
 
+### 免审批执行
+
+默认沿用 Agent 自身的权限配置。要让工具调用免人工审批，在**运行 Agent 的机器上**启动服务时指定 `--yolo`，等价于 `--permission-mode yolo`。客户端继续使用原来的 MCP 地址。
+
+```bash
+a2a-mcp dsh --port 8013 --yolo
+```
+
+**这个开关对整个实例的所有调用方生效。** Codex 和 DSH 还会关闭自身的命令沙箱。仅在隔离环境中用低权限账户运行，限制 MCP 访问。切换模式时 DSH 会分别保存两套会话。各 Agent 支持情况及 CodeBuddy 的额外条件见[权限模式](docs/operations.md#权限模式)。
+
 ## 一分钟验收
 
 在项目根目录运行下面的命令。首次执行需要下载依赖。

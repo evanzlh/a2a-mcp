@@ -27,6 +27,29 @@ a2a-mcp codex --port 8012 --executable /path/to/codex -- --model MODEL_ID
 - 本地模式忽略 `A2A_AUTH_TOKEN`。自动清空传给 Agent 的两个桥接认证变量。`MCP_AUTH_TOKEN` 仍控制外部访问。CLI 模式通过文本说明交换文件，可以使用 `--enable-files` 或 `--file-mode shared --file-dir ...`。`--native-files` 和 `--rpc-url` 仅适用于外部上游。
 - 停止本地服务会关闭适配器和它管理的子进程。重启会丢失进程内的 A2A 任务记录，底层会话能否恢复取决于具体适配器。避免让 Agent 在自身工具配置中调用自己的地址。
 
+### 权限模式
+
+`--permission-mode default` 等同于省略该参数，保留 Agent 的配置、环境变量和原生选项。已有的免审批设置仍然有效。`--permission-mode yolo` 或 `--yolo` 启用 Agent 的免人工审批模式，放在原生参数分隔符 `--` 之前。以下两行等价。
+
+```bash
+a2a-mcp dsh --port 8013 --permission-mode yolo
+a2a-mcp dsh --port 8013 --yolo
+```
+
+权限由运行 Agent 的服务端在启动时选择。远程部署时，在远端执行启动命令。所有获准调用该实例的客户端共享这一设置，单次 MCP 请求无法修改它。启动时会输出警告。**只对可信调用方开放，使用隔离环境和低权限账户，避免挂载无关项目或生产凭据。** `--cwd` 仅指定工作目录。MCP 鉴权、操作系统权限、组织策略和工具本身的访问限制仍然生效。
+
+| Agent | YOLO 的原生设置 | 注意事项 |
+|---|---|---|
+| `dsh` | 子进程使用 `DSH_PERMISSION_MODE=danger-full-access` | 默认 SDK 配置下关闭文件和[命令沙箱](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/shell/bash-sandbox/README.md)，不再启动 Bubblewrap。自定义 profile 需支持该设置 |
+| `codex` | [`--dangerously-bypass-approvals-and-sandbox`](https://developers.openai.com/codex/cli/reference/) | 同时关闭命令沙箱。工作目录的 Git 信任检查单独控制 |
+| `claude`、`antigravity` | `--dangerously-skip-permissions` | 在首轮和续聊中都跳过工具审批 |
+| `omp` | `--approval-mode yolo` | 每次启动会话进程时传入 |
+| `codebuddy` | `--dangerously-skip-permissions` | 按[官方说明](https://www.codebuddy.cn/docs/cli/env-vars)还需在隔离环境中设置 `CODEBUDDY_IS_SANDBOX=1`，否则高风险操作仍可能要求确认，桥接器会拒绝启动。该变量只声明环境已隔离，不会创建沙箱 |
+
+`pi` 和 `openclaw` 目前没有接入等价开关，指定 YOLO 会报错。使用 `--url` 时请在外部 A2A 服务中配置权限。避免将 YOLO 与原生权限选项混用，例如 `--yolo -- --sandbox read-only`。
+
+DSH 会在恢复会话时读取保存的权限。为防止跨模式沿用权限，两种模式下同一 `context_id` 分别保存历史。首次切换会开启新会话，切回后可以继续原模式的对话。工作区中的文件仍然共享。默认模式继续使用升级前的会话。
+
 ### CodeBuddy CLI
 
 按[官方安装指南](https://www.codebuddy.cn/docs/cli/installation)安装腾讯 CodeBuddy Code，在运行服务的账户下完成模型配置。若系统里的 `cbc` 指向其他软件，请用 `--executable` 明确指定 CodeBuddy 路径。
@@ -36,7 +59,7 @@ a2a-mcp codebuddy --port 8014 --cwd /path/to/project
 a2a-mcp codebuddy --port 8014 -- --model MODEL_ID --tools ""
 ```
 
-第二条示例关闭内置工具，适合验证对话。桥接器按[非交互模式](https://www.codebuddy.cn/docs/cli/headless)每轮启动一次 CLI，从标准输入传入任务，只向调用方返回最终答复。不会自动加入 `-y` 或跳过权限审批。需要授权的操作可能被 CLI 拦截。由提供方决定授予哪些权限。
+第二条示例关闭内置工具，适合验证对话。桥接器按[非交互模式](https://www.codebuddy.cn/docs/cli/headless)每轮启动一次 CLI，从标准输入传入任务，只向调用方返回最终答复。默认不会加入 `-y`，需要授权的操作可能被 CLI 拦截。免审批执行的条件见[权限模式](#权限模式)。
 
 同一 `context_id` 的请求依次执行，使用保存的 `session_id` 通过 `--resume` 续聊。映射保存在 `$XDG_STATE_HOME/a2a-adapter/codebuddy/<工作目录摘要>/sessions.json`。会话恢复失败时，桥接器不会在新会话中自动重发原任务。输出格式、会话选择和后台运行参数由桥接器管理。异步提交和长轮询由桥接器处理，单次 CLI 进程退出后不托管 CodeBuddy 内部的后台任务。
 
