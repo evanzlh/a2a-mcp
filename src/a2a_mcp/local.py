@@ -81,13 +81,15 @@ class LocalAgent:
     async def transport(
         self, task_timeout: float, description: str | None
     ) -> AsyncIterator[httpx.ASGITransport]:
-        from a2a_adapter import load_adapter, to_a2a  # type: ignore[import-untyped]
+        from a2a_adapter import to_a2a  # type: ignore[import-untyped]
+
+        from .adapters import local_adapter
 
         driver = DRIVERS[self.kind]
         text = description or f"{driver.label} agent working in {self.cwd.name or self.cwd.anchor}"
         executable = self.command if self.kind in {"pi", "omp"} else self.command[0]
         directory_key = "working_directory" if self.kind == "openclaw" else "working_dir"
-        adapter = load_adapter(
+        adapter = local_adapter(
             {
                 "adapter": driver.adapter,
                 directory_key: str(self.cwd),

@@ -20,13 +20,25 @@ FAKE = """
 import json,os,sys,time
 from pathlib import Path
 
-prompt = sys.stdin.read().strip()
+agy = sys.argv[-1].startswith("--print=")
+prompt = sys.argv[-1].removeprefix("--print=") if agy else sys.stdin.read().strip()
 if prompt == 'hold':
     Path("started").write_text(str(os.getpid()))
     time.sleep(30)
 answer = json.dumps({"args":sys.argv[1:],"prompt":prompt,"cwd":os.getcwd(),
                      "has_token":bool(os.getenv("A2A_AUTH_TOKEN") or os.getenv("MCP_AUTH_TOKEN"))})
-if "--json" in sys.argv:
+if agy:
+    result = {"status":"SUCCESS","conversation_id":"conversation1","response":answer}
+    if prompt in ("denied", "next"):
+        result["denied_actions"] = [{"action":"mcp","display_name":"private-name"}]
+    if prompt == "denied":
+        result["response"] = ""
+    else:
+        for chunk in (answer[:8],answer[8:]):
+            print(json.dumps({"event":"step_update","step_update":{
+                "step_type":"agent_response","text_delta":chunk}}))
+    print(json.dumps({"event":"result","result":result}))
+elif "--json" in sys.argv:
     print(json.dumps({"type":"thread.started","thread_id":"thread1"}))
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
 else:
@@ -98,9 +110,9 @@ async def ready(proc, port):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and signal test")
-@pytest.mark.parametrize("kind", ["codex", "claude"])
+@pytest.mark.parametrize("kind", ["codex", "claude", "antigravity"])
 async def test_managed_cli(kind, local_project, monkeypatch):
-    executable = local_project.parent / kind
+    executable = local_project.parent / DRIVERS[kind].command
     executable.write_text("#!/usr/bin/env python3\n" + FAKE)
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", str(local_project.parent) + os.pathsep + os.environ["PATH"])
@@ -145,8 +157,16 @@ async def test_managed_cli(kind, local_project, monkeypatch):
             )
             assert "委派建议" not in str(await client.list_tools()) + client.instructions
             task = await call(client, "send_message", message="first")
-            result = await call(client, "get_task", task_id=task["task_id"], wait_seconds=3)
+            completed = await client.call_tool(
+                "get_task", {"task_id": task["task_id"], "wait_seconds": 3}
+            )
+            result = completed.structured_content
             assert result["status"] == "completed", result
+            parts = result["artifacts"][0]["parts"]
+            assert "".join(p["text"] for p in parts) == result["message"]
+            assert json.loads(completed.content[0].text) == {
+                k: v for k, v in result.items() if k != "artifacts"
+            }
             reply = json.loads(result["message"])
             assert not reply["has_token"]
             assert reply["prompt"] == "first" and reply["cwd"] == str(local_project)
@@ -156,8 +176,14 @@ async def test_managed_cli(kind, local_project, monkeypatch):
                 client, "send_message", message="next", context_id=task["context_id"]
             )
             result = await call(client, "get_task", task_id=follow["task_id"], wait_seconds=3)
-            expected = "thread1" if kind == "codex" else "session1"
-            assert expected in json.loads(result["message"])["args"]
+            sessions = {"codex": "thread1", "claude": "session1", "antigravity": "conversation1"}
+            assert sessions[kind] in json.loads(result["message"])["args"]
+            if kind == "antigravity":
+                denied = await call(client, "send_message", message="denied")
+                failure = await call(client, "get_task", task_id=denied["task_id"], wait_seconds=3)
+                assert failure["status"] == "failed"
+                assert "permission denial" in failure["message"]
+                assert "private-name" not in str(failure)
             hold = await call(client, "send_message", message="hold")
             assert hold["status"] in ("submitted", "working")
             marker = local_project / "started"
@@ -177,6 +203,24 @@ async def test_managed_cli(kind, local_project, monkeypatch):
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.parametrize(
+    ("artifact", "duplicate"),
+    [
+        ({"parts": [{"text": "A"}, {"text": "B"}]}, True),
+        ({"parts": [{"text": "A"}, {"text": "B!"}]}, False),
+        ({"name": "report", "parts": [{"text": "AB"}]}, False),
+        ({"metadata": {"source": "test"}, "parts": [{"text": "AB"}]}, False),
+        ({"parts": [{"text": "AB", "filename": "report.txt"}]}, False),
+        ({"parts": [{"text": "AB"}, {"url": "https://example.org/report"}]}, False),
+    ],
+)
+def test_keep_distinct_artifacts(artifact, duplicate):
+    from a2a_mcp.server import _has_repeated_reply
+
+    assert _has_repeated_reply({"message": "AB", "artifacts": [artifact]}) is duplicate
+    assert not _has_repeated_reply({"message": "AB", "artifacts": [artifact, artifact]})
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable test")
