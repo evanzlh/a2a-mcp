@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.5.0 · 2026-12-15
+
+- 新增 `a2a-mcp codebuddy`，支持腾讯 CodeBuddy CLI 的 `codebuddy` 和 `cbc` 命令。按会话保存恢复标识，只公开最终答复，恢复失败时不自动重发任务。
+- 新增 `a2a-mcp dsh`，通过可选依赖 `.[dsh]` 使用 DeepSeek Harness SDK 和内置运行时。支持独立持久会话、任务取消和模型参数配置，启动子进程时清空桥接认证变量。
+- 增加[本地适配器开发说明](docs/adapters.md)和[启动示例](docs/operations.md#本地模式)。继续使用 `a2a-adapter 0.4.9`，MCP 工具契约保持不变。
+
 ## 0.4.0 · 2026-12-15
 
 - 无参数的 `get_agent_card` 工具描述也包含 Agent 级摘要，支持只预加载这一个工具。`get_agent_card` 和 `get_task` 提供只读提示。补充[三种客户端的接入示例与实测结果](docs/clients.md)。

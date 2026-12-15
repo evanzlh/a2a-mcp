@@ -19,11 +19,21 @@ uv tool install .
 ```bash
 a2a-mcp codex --port 8011
 a2a-mcp claude --port 8010
+a2a-mcp codebuddy --port 8014
 ```
 
-把 `http://127.0.0.1:8011/mcp` 或 `http://127.0.0.1:8010/mcp` 填入调用方。服务内置 `a2a-adapter`，只监听 MCP 端口。按 Ctrl+C 停止服务和托管的 Agent。对应的 Agent CLI 需要提前安装并登录。
+把对应地址填入调用方，例如 CodeBuddy 的 `http://127.0.0.1:8014/mcp`。服务内置 `a2a-adapter`，只监听 MCP 端口。按 Ctrl+C 停止服务和托管的 Agent。对应的 Agent CLI 需要提前安装并登录。
 
-也可以直接在本仓库用 `uv run --locked a2a-mcp codex --port 8011 --cwd /path/to/project`。省略 `--cwd` 时使用当前工作目录。支持 `codex`、`claude`、`pi`、`omp`、`openclaw` 和 `antigravity`。更多参数见[本地模式说明](docs/operations.md#本地模式)。
+**DeepSeek Harness** 使用可选的 `dsh` 依赖，包含 SDK 和运行时。需要它时，在仓库根目录用下面的安装命令替代基础安装。通过服务进程环境提供 `DEEPSEEK_API_KEY`。
+
+```bash
+uv tool install '.[dsh]'
+a2a-mcp dsh --port 8013
+```
+
+调用方连接 `http://127.0.0.1:8013/mcp`。也可以直接在本仓库运行 `uv run --locked --extra dsh a2a-mcp dsh --port 8013 --cwd /path/to/project`。省略 `--cwd` 时使用当前工作目录。
+
+其他入口包括 `pi`、`omp`、`openclaw` 和 `antigravity`。各 Agent 的参数、会话和权限说明见[本地模式](docs/operations.md#本地模式)。
 
 ## 一分钟验收
 
@@ -145,7 +155,8 @@ uv run ruff format --check .
 uv run ruff check .
 uv run mypy
 uv run pytest -q
+uv run --locked --extra dsh pytest -q tests/test_dsh.py
 uv build
 ```
 
-测试使用本地 HTTP 服务，覆盖真实 A2A Adapter 与 MCP SDK、0.3 兼容报文、SSE 回退、断线与重试、权限校验、任务超时、跨实例文件引用与共享目录。查看[版本记录](CHANGELOG.md)和[运维说明](docs/operations.md)。
+测试使用本地 HTTP 服务，覆盖真实 A2A Adapter 与 MCP SDK、0.3 兼容报文、SSE 回退、断线与重试、权限校验、任务超时、跨实例文件引用与共享目录。可选的 `--extra dsh` 测试启动官方运行时并连接本地模拟模型，不消耗模型额度。查看[版本记录](CHANGELOG.md)、[运维说明](docs/operations.md)和[新增适配器的方法](docs/adapters.md)。

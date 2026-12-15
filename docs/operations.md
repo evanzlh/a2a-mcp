@@ -8,7 +8,7 @@ a2a-mcp claude --port 8010 --cwd /path/to/project --name "Review" --description 
 a2a-mcp codex --port 8012 --executable /path/to/codex -- --model MODEL_ID
 ```
 
-每行是一个独立示例。仅向受信任的调用方开放本地模式，Agent 将以服务进程的账户权限、指定工作目录及自身配置执行任务。启动前自行完成登录。启动时只检查可执行文件和工作目录，首次委派任务时才会真正调用 Agent。
+每行是一个独立示例。仅向受信任的调用方开放本地模式，Agent 将以服务进程的账户权限、指定工作目录及自身配置执行任务。启动前完成登录或配置提供方凭据。启动时检查本地依赖和工作目录，首次委派任务时才会真正调用 Agent。
 
 | 位置参数 | 默认可执行文件 |
 |---|---|
@@ -18,12 +18,40 @@ a2a-mcp codex --port 8012 --executable /path/to/codex -- --model MODEL_ID
 | `omp` | `omp`，可用 `A2A_OMP_COMMAND` 指定命令 |
 | `openclaw` | `openclaw` |
 | `antigravity` | `agy` |
+| `codebuddy` | 腾讯 CodeBuddy Code 的 `codebuddy`，找不到时尝试 `cbc` |
+| `dsh` | 使用 DeepSeek Harness SDK 自带的运行时，无需系统安装 `dsh` |
 
 - `--cwd` 默认为启动目录。`--executable` 指定可执行文件名或路径，优先于默认值和命令环境变量。`--name` 设置显示名，默认采用产品与项目目录名。
-- `--` 之前是桥接器参数，之后是 Agent 原生参数，逐个传递。适配器保留输出格式、会话恢复等参数。`--task-timeout` 同时传给本地适配器。
+- CLI 模式下，`--` 之前是桥接器参数，之后是 Agent 原生参数，逐个传递。适配器保留输出格式、会话恢复等参数。`dsh` 使用专用 SDK 参数。`--task-timeout` 同时传给本地适配器。
 - 进程内通过 `a2a-adapter` 和 ASGI 调用 A2A JSON-RPC。卡中以 `.a2a.invalid` 结尾的主机是内部标识，不对外监听。外部只使用 `/mcp` 和可选的 `/files/*`。本地长轮询通过快照查询实现，避免进程内 HTTP 传输缓冲 SSE。
 - 本地模式忽略 `A2A_AUTH_TOKEN`。自动清空传给 Agent 的两个桥接认证变量。`MCP_AUTH_TOKEN` 仍控制外部访问。CLI 模式通过文本说明交换文件，可以使用 `--enable-files` 或 `--file-mode shared --file-dir ...`。`--native-files` 和 `--rpc-url` 仅适用于外部上游。
 - 停止本地服务会关闭适配器和它管理的子进程。重启会丢失进程内的 A2A 任务记录，底层会话能否恢复取决于具体适配器。避免让 Agent 在自身工具配置中调用自己的地址。
+
+### CodeBuddy CLI
+
+按[官方安装指南](https://www.codebuddy.cn/docs/cli/installation)安装腾讯 CodeBuddy Code，在运行服务的账户下完成模型配置。若系统里的 `cbc` 指向其他软件，请用 `--executable` 明确指定 CodeBuddy 路径。
+
+```bash
+a2a-mcp codebuddy --port 8014 --cwd /path/to/project
+a2a-mcp codebuddy --port 8014 -- --model MODEL_ID --tools ""
+```
+
+第二条示例关闭内置工具，适合验证对话。桥接器按[非交互模式](https://www.codebuddy.cn/docs/cli/headless)每轮启动一次 CLI，从标准输入传入任务，只向调用方返回最终答复。不会自动加入 `-y` 或跳过权限审批。需要授权的操作可能被 CLI 拦截。由提供方决定授予哪些权限。
+
+同一 `context_id` 的请求依次执行，使用保存的 `session_id` 通过 `--resume` 续聊。映射保存在 `$XDG_STATE_HOME/a2a-adapter/codebuddy/<工作目录摘要>/sessions.json`。会话恢复失败时，桥接器不会在新会话中自动重发原任务。输出格式、会话选择和后台运行参数由桥接器管理。异步提交和长轮询由桥接器处理，单次 CLI 进程退出后不托管 CodeBuddy 内部的后台任务。
+
+### DeepSeek Harness
+
+在项目根目录安装 `uv tool install '.[dsh]'`。通过服务管理器或当前终端的环境提供 `DEEPSEEK_API_KEY`，无需把凭据放入命令或 MCP 配置。
+
+```bash
+a2a-mcp dsh --port 8013 --cwd /path/to/project
+a2a-mcp dsh --port 8013 --model deepseek-v4-flash --max-tokens 4096
+```
+
+直接传入 `--model`、`--provider`、`--profile`、`--reasoning-effort`、`--max-tokens`、`--dsh-home` 或 `--startup-timeout`。SDK 不接收 `--` 后面的 CLI 选项。只有使用自备的 SDK 运行时才需要 `--executable`。默认沿用上游的 `sdk` 配置，启动超时为 30 秒。切换配置前检查其工具权限。
+
+上游在首次请求时启动运行时，各会话共用一个运行时，任务串行执行。每个 `context_id` 对应独立的持久化会话。会话目录依次取 `--dsh-home`、`DSH_HOME`、`$XDG_STATE_HOME/a2a-adapter/deepseek-harness/<工作目录摘要>/`。取消运行中的任务会关闭当前运行时，下次任务会重新启动。详见[上游适配器](https://github.com/hybroai/a2a-adapter/blob/v0.4.9/a2a_adapter/integrations/deepseek_harness.py)。
 
 ### Pi 和 omp 的会话
 
