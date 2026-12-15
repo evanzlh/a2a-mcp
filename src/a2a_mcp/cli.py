@@ -28,6 +28,22 @@ def byte_count(value: str) -> int:
     return int(match[1]) << (10 * " KMGT".index(match[2] or " "))
 
 
+def read_instructions(value: str) -> str:
+    """Snapshot only the Markdown file explicitly selected by the operator."""
+    try:
+        path = Path(value).expanduser()
+        if not path.is_file():
+            raise argparse.ArgumentTypeError(f"Expected a regular file: {path}")
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"Expected UTF-8 Markdown: {value}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise argparse.ArgumentTypeError(f"Cannot read {value}: {exc}") from exc
+    if not text.strip() or "\x00" in text:
+        raise argparse.ArgumentTypeError(f"Expected non-empty Markdown text: {value}")
+    return text
+
+
 def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
@@ -37,6 +53,7 @@ def parse_args(argv: list[str] | None = None) -> Settings:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   a2a-mcp codex --port 8011 --cwd ./project
+  a2a-mcp codex --description "Review code" --instructions ./AGENT.md
   a2a-mcp claude --port 8010 -- --model sonnet
   a2a-mcp --url http://127.0.0.1:9011 --port 8011
 
@@ -58,6 +75,12 @@ and A2A_AUTH_TOKEN for an external upstream only.""",
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--public-url", help="Public HTTP(S) base URL, without /mcp")
     parser.add_argument("--description", help="Override the short tool description")
+    parser.add_argument(
+        "--instructions",
+        type=read_instructions,
+        metavar="FILE",
+        help="UTF-8 Markdown for callers, read at startup and disclosed only by get_agent_card",
+    )
     parser.add_argument("--max-concurrent", type=int, default=8)
     parser.add_argument("--rate-limit", type=int, default=60, help="New submissions per minute")
     parser.add_argument(

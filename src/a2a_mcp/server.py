@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -17,6 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
 from .bridge import Bridge
+from .card import AgentProfile
 from .config import Settings
 from .files.exchange import FileRef
 from .files.routes import FileRoutes
@@ -76,19 +78,21 @@ async def _call(operation: Awaitable[Result]) -> Result:
 
 
 def make_server(bridge: Bridge) -> MCPServer[Any]:
-    card = bridge.upstream.card
-    name = " ".join(card["name"].split())[:128]
-    description = bridge.cfg.description or card.get("description", "")
-    summary = f"{name} — {' '.join(description.split())[:384]}"
+    profile = AgentProfile.from_card(bridge.upstream.card, bridge.cfg)
+    summary = profile.summary
+    markdown = bridge.cfg.instructions or profile.markdown()
     server: MCPServer[Any] = MCPServer(
-        name=name,
+        name=profile.name,
         version=__version__,
         instructions=f"{summary}. Delegate with send_message. Use get_agent_card for details.",
     )
 
-    @server.tool(description="Read the full A2A Agent Card, including skills and examples.")
-    async def get_agent_card() -> Result:
-        return card
+    @server.tool(description="Read this agent's Markdown guide when you need delegation details.")
+    async def get_agent_card() -> Annotated[CallToolResult, AgentProfile]:
+        return CallToolResult(
+            content=[TextContent(text=markdown)],
+            structured_content=profile.model_dump(exclude_none=True),
+        )
 
     send_description = (
         f"{summary}. Send a task or question. Omit IDs for a new conversation, use context_id "

@@ -59,6 +59,7 @@ class Settings:
     storage_limit: int = 1024**3
     native_files: bool = False
     agent: LocalAgent | None = None
+    instructions: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.agent and (self.url != self.agent.url or self.rpc_url or self.a2a_token):

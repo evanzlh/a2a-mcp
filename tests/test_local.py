@@ -106,6 +106,13 @@ async def test_managed_cli(kind, local_project, monkeypatch):
     monkeypatch.setenv("PATH", str(local_project.parent) + os.pathsep + os.environ["PATH"])
     port = unused_port()
     cli = os.environ.get("BRIDGE_UNDER_TEST", "a2a-mcp")
+    # Never discover project files implicitly. Only Codex is given a public guide.
+    guide = local_project / "AGENT.md"
+    guide.write_text("Private project instructions", encoding="utf-8")
+    public = local_project.parent / "public guide.md"
+    markdown = "## 委派建议\n\n提供待审查的分支和测试步骤。\n"
+    public.write_text(markdown, encoding="utf-8")
+    options = ["--instructions", str(public)] if kind == "codex" else []
     proc = await asyncio.create_subprocess_exec(
         cli,
         kind,
@@ -119,6 +126,7 @@ async def test_managed_cli(kind, local_project, monkeypatch):
         "Managed agent",
         "--description",
         "Only this project",
+        *options,
         "--",
         "--model",
         "one value",
@@ -126,15 +134,23 @@ async def test_managed_cli(kind, local_project, monkeypatch):
     try:
         await ready(proc, port)
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
-            card = await call(client, "get_agent_card")
-            assert card["name"] == "Managed agent"
-            assert card["description"] == "Only this project"
+            public.unlink()
+            expected = {"name": "Managed agent", "description": "Only this project"}
+            if options:
+                expected["instructions"] = markdown
+            result = await client.call_tool("get_agent_card", {})
+            assert result.structured_content == expected
+            assert result.content[0].text == (
+                markdown if options else "# Managed agent\n\nOnly this project"
+            )
+            assert "委派建议" not in str(await client.list_tools()) + client.instructions
             task = await call(client, "send_message", message="first")
             result = await call(client, "get_task", task_id=task["task_id"], wait_seconds=3)
             assert result["status"] == "completed", result
             reply = json.loads(result["message"])
             assert not reply["has_token"]
             assert reply["prompt"] == "first" and reply["cwd"] == str(local_project)
+            assert "--instructions" not in reply["args"] and str(public) not in reply["args"]
             assert reply["args"][reply["args"].index("--model") + 1] == "one value"
             follow = await call(
                 client, "send_message", message="next", context_id=task["context_id"]

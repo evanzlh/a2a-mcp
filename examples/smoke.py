@@ -59,7 +59,9 @@ async def check(port):
                 raise RuntimeError(result.content)
             return result.structured_content
 
-        assert (await call("get_agent_card"))["name"] == "Postcard"
+        card = await call("get_agent_card")
+        assert set(card) == {"name", "description", "instructions"}
+        assert card["name"] == "Postcard" and "city name" in card["instructions"]
         submitted = await call(
             "send_message", message="postcard", accept_files=True, request_id="demo-1"
         )

@@ -13,8 +13,21 @@ async def test_mcp_card_and_tasks(mode):
         tools = {t.name: t for t in (await c.list_tools()).tools}
         assert set(tools) == {"get_agent_card", "send_message", "get_task", "cancel_task"}
         desc = tools["send_message"].description
-        assert "Answer test questions" in desc and "private-details" not in desc
-        assert (await call(c, "get_agent_card"))["skills"][0]["id"] == "private-details"
+        detail = "Details available only on the card."
+        assert "Answer test questions" in desc and detail not in desc
+        assert detail not in str(tools) and detail not in c.instructions
+        result = await c.call_tool("get_agent_card", {})
+        assert not result.is_error
+        assert result.structured_content == {
+            "name": "Bridge Test",
+            "description": "Answer test questions",
+            "instructions": f"## Details\n\n{detail}",
+        }
+        assert (
+            result.content[0].text
+            == f"# Bridge Test\n\nAnswer test questions\n\n## Details\n\n{detail}"
+        )
+        assert "internal.invalid" not in str(result) and "private-details" not in str(result)
         res = await call(c, "send_message", message="ask")
         task = res["task_id"]
         ask = await call(c, "get_task", task_id=task, wait_seconds=2)
