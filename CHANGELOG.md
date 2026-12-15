@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.8.0 · 2026-12-15
+
+- 开启文件交换后，`get_agent_card` 的工具描述标明支持文件收发，`send_message` 引导客户端上传本地文件、传递引用并按需请求文件产物。
+- `prepare_upload` 提示客户端确认 HTTP 201 后再提交引用。有文件的结果新增 `instructions`，引导客户端用 HTTP GET 保存到指定位置。无文件的任务结果保持不变。
+- 继续使用原有 MCP 地址、工具和参数。详见[双向文件](README.md#双向文件)。
+
 ## 0.7.0 · 2026-12-15
 
 - 新增 [SSH 反向隧道](docs/operations.md#ssh-反向隧道)。在提供方指定 `--ssh-reverse user@server`，远端客户端即可通过回环地址访问服务。可用 `--ssh-remote-port` 指定远端端口，默认与本地相同。

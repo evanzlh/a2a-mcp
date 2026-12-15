@@ -152,14 +152,20 @@ send_message(message="Hangzhou", context_id="C1", request_id="op-3")
 
 ## 双向文件
 
+启动服务时开启文件交换，客户端沿用原来的 MCP 地址。可以直接对客户端 Agent 说“把当前目录的 `sales.csv` 交给远端助手分析，生成 `report.xlsx` 后下载到当前目录。”
+
 ```bash
-uv run --locked a2a-mcp --url http://127.0.0.1:9011 --enable-files
+a2a-mcp codex --port 8011 --enable-files
 ```
 
+启用后，`get_agent_card` 的工具描述会标明支持文件收发，`send_message` 会说明何时传引用和请求文件产物。上传和下载的具体步骤随工具结果返回。客户端 Agent 需要有本地文件读写和 HTTP 请求权限，服务端 Agent 需要能访问文件地址或[共享目录](docs/operations.md#共享目录)。
+
+一次完整的文件交换包含以下步骤。
+
 1. 调用 `prepare_upload(filename="sales.csv")`。
-2. 客户端将原始字节用 HTTP PUT 发送到 `upload_url`，确认响应为 201。可使用 `curl -f --upload-file sales.csv "$UPLOAD_URL"`。
+2. 客户端按返回的 `instructions` 将原始字节用 HTTP PUT 发送到 `upload_url`，确认响应为 201。可使用 `curl -f --upload-file sales.csv "$UPLOAD_URL"`。
 3. 将返回的 `file` 对象放进 `send_message` 的 `files` 数组。需要取回产物时设置 `accept_files=true`，没有输入文件时也可单独设置。
-4. 任务结束时检查 `files`。每个 `ref` 可用 HTTP GET 下载，也可直接转给另一个有权访问该地址的 Agent。
+4. 如果任务仍在执行，用 `get_task` 等待。最终结果包含 `files` 时，`instructions` 会提示客户端用 HTTP GET 下载到用户指定的位置。也可直接转交引用给有权访问该地址的 Agent。
 
 ```json
 {

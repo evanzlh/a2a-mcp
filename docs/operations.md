@@ -194,6 +194,10 @@ send_message ──┬─ Message ───────────────�
 
 文件功能默认关闭。开启后由同一个进程和端口提供 HTTP 文件路由。`--enable-files` 等价于 `--file-mode http`。
 
+HTTP 和共享目录模式都按需提供客户端引导，无需另配提示词。只预加载 `get_agent_card` 也能发现文件能力。`send_message` 的工具描述引导客户端上传本地文件、传递引用和请求产物。上传失败时应报告原因，避免把文件内容粘贴进消息。
+
+`prepare_upload` 返回的 `instructions` 说明如何上传。任务结果仅在包含 `files` 时附带下载 `instructions`，包括 `send_message` 直接拿到的结果和 `get_task` 查到的结果。该字段出现在 MCP 文本和结构化结果中，独立于 `get_agent_card` 的委派说明。下载前确认来源可信，勿将 MCP Bearer 令牌附加到文件请求。
+
 | 地址 | 调用方 | 语义 |
 |---|---|---|
 | `PUT /files/uploads/{token}` | 客户端 | 按原始字节上传，成功一次后凭证失效 |
