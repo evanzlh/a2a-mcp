@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.3.0 · 2026-12-15
+
+- **接口变更**。`get_agent_card()` 的文本结果改为 Markdown。结构化结果保留 `name`、`description` 和可选的 `instructions`。依赖原始 A2A 字段或 `skills` 数组的客户端需要调整。
+- 本地和外部 A2A 模式都支持 `--instructions FILE`，用于按需提供详细的委派说明。工具列表仍只展示能力摘要。
+- 未指定文件时，从上游名称、描述、能力和示例生成 Markdown，合并重复内容。增加[示例说明](examples/AGENT.md)。
+
 ## 0.2.0 · 2026-12-15
 
 - 支持通过 `a2a-mcp codex`、`a2a-mcp claude` 等命令直接选择本地 Agent。保留原有 `--url` 入口。

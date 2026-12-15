@@ -64,13 +64,26 @@ uv run --locked a2a-mcp --url http://127.0.0.1:9011
 
 已安装命令时可以直接运行 `a2a-mcp --url http://127.0.0.1:9011`。外部服务的生命周期由部署方管理。
 
-## 工具契约
+## 让调用方了解 Agent 的能力
 
-启动时桥接器读取 Agent Card。`send_message` 的工具描述和 Server Instructions 包含 Agent 名称和简短描述。`--description` 可以替换短描述，本地模式下也会更新 Agent Card。Skill、示例等完整信息通过 `get_agent_card` 读取。宿主自行决定何时将工具定义加载到模型上下文。
+在仓库根目录运行以下示例。调用方看到的简短介绍是“审查代码变更，定位回归和测试遗漏”。需要委派建议和示例时，调用 `get_agent_card()` 即可读取 [examples/AGENT.md](examples/AGENT.md)。
+
+```bash
+a2a-mcp codex --port 8011 \
+  --name "Code Reviewer" \
+  --description "审查代码变更，定位回归和测试遗漏" \
+  --instructions ./examples/AGENT.md
+```
+
+- `--description` 设置 `send_message` 工具描述和 MCP Server Instructions 里的能力摘要。具体加载时机由客户端决定。
+- `--instructions` 指定给调用方阅读的 UTF-8 Markdown 文件。本地模式和 `--url` 模式都支持。桥接器在启动时读取一次，只有调用 `get_agent_card` 才会返回正文。文件内容不会自动加到委派任务的提示词中。
+- 省略文件时，桥接器根据 Agent 名称、描述和上游提供的能力及示例生成 Markdown，省去重复的介绍。原始 A2A Agent Card 留在服务端。
+
+## 工具契约
 
 | 工具 | 用途 |
 |---|---|
-| `get_agent_card()` | 返回启动时获取的原始 Agent Card |
+| `get_agent_card()` | 按需读取 Markdown 能力说明。结构化结果包含 `name`、`description` 和可选的 `instructions` |
 | `send_message(message, context_id?, task_id?, request_id?)` | 发起任务、继续会话或回答问题 |
 | `get_task(task_id, wait_seconds=0)` | 查询任务或等待 0–300 秒，返回状态和完整结果 |
 | `cancel_task(task_id)` | 请求上游取消，以返回的实际状态为准 |
