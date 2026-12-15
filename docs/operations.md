@@ -25,6 +25,12 @@ a2a-mcp codex --port 8012 --executable /path/to/codex -- --model MODEL_ID
 - 本地模式忽略 `A2A_AUTH_TOKEN`。自动清空传给 Agent 的两个桥接认证变量。`MCP_AUTH_TOKEN` 仍控制外部访问。CLI 模式通过文本说明交换文件，可以使用 `--enable-files` 或 `--file-mode shared --file-dir ...`。`--native-files` 和 `--rpc-url` 仅适用于外部上游。
 - 停止本地服务会关闭适配器和它管理的子进程。重启会丢失进程内的 A2A 任务记录，底层会话能否恢复取决于具体适配器。避免让 Agent 在自身工具配置中调用自己的地址。
 
+### Pi 和 omp 的会话
+
+从 0.4.0 开始，桥接器按 `context_id` 分开保存本地 Pi 和 omp 的会话历史。每轮按需启动一个 RPC 子进程，完成后关闭。续聊会多一次 CLI 启动开销。单个实例内，同一会话按顺序执行，不同会话可以并发。省略 `context_id` 和 `task_id` 即可独立开聊。
+
+历史位于 `$XDG_STATE_HOME/a2a-adapter/<agent>/<工作目录摘要>/contexts/<会话摘要>/`，状态根目录默认是 `~/.local/state`。升级后不自动导入 0.3.0 的单会话历史。文件交换的过期时间不影响会话历史。使用同一账户、同一 Agent 和同一工作目录的实例会共用这份存储，避免跨进程同时写入同一会话。会话分开存储不提供用户间的权限隔离。
+
 ## 外部 A2A 模式
 
 ```bash
@@ -46,7 +52,7 @@ a2a-mcp --url http://127.0.0.1:9011 \
   --description "审查代码变更" --instructions ./examples/AGENT.md
 ```
 
-工具索引使用 Agent 名称和一行简述，分别最多 128 和 384 个字符。简述默认取自上游的 `description`。`get_agent_card()` 保留完整描述，工具调用参数为空。
+工具索引使用 Agent 名称和一行简述，分别最多 128 和 384 个字符。简述默认取自上游的 `description`。客户端可通过 `get_agent_card` 或 `send_message` 的工具定义读取摘要。`get_agent_card()` 保留完整描述，工具调用参数为空。不同客户端的加载策略及验证方法见[客户端接入](clients.md)。
 
 | 配置 | MCP 文本结果 | `structuredContent` |
 |---|---|---|
@@ -147,6 +153,9 @@ uv run --locked a2a-mcp --url http://127.0.0.1:9011 \
 
 | 现象 | 优先检查 |
 |---|---|
+| Agent 看得到服务名，却说不出能力 | 重新连接服务，检查客户端是否预加载了 `get_agent_card` 的工具描述 |
+| 提交时出现 `Not inside a trusted directory` | 检查服务端 Codex CLI 的工作目录。用 `--cwd` 指向你信任的 Git 项目 |
+| Antigravity 任务返回 `failed` 和 `permission denial` | 检查服务端 `agy` 的权限策略。非交互执行期间，MCP 客户端无法代替服务端进行人工审批 |
 | 进程启动失败 | 访问 `<A2A 基址>/.well-known/agent-card.json`，检查名称、JSON-RPC 接口和授权 |
 | MCP 返回 401 | 检查客户端 Bearer Token 与 `MCP_AUTH_TOKEN` |
 | 返回 403 或 421 | 检查 Host、Origin、`--public-url` 和代理是否保留主机头 |

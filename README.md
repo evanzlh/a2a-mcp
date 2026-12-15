@@ -75,9 +75,11 @@ a2a-mcp codex --port 8011 \
   --instructions ./examples/AGENT.md
 ```
 
-- `--description` 设置 `send_message` 工具描述和 MCP Server Instructions 里的能力摘要。具体加载时机由客户端决定。
+- `--description` 把能力摘要写入 `get_agent_card`、`send_message` 的工具描述和 MCP Server Instructions。具体加载时机由客户端决定。
 - `--instructions` 指定给调用方阅读的 UTF-8 Markdown 文件。本地模式和 `--url` 模式都支持。桥接器在启动时读取一次，只有调用 `get_agent_card` 才会返回正文。文件内容不会自动加到委派任务的提示词中。
 - 省略文件时，桥接器根据 Agent 名称、描述和上游提供的能力及示例生成 Markdown，省去重复的介绍。原始 A2A Agent Card 留在服务端。
+
+Antigravity CLI 默认按需加载工具。希望模型一开始就能选对 Agent 时，可以只给无参数的 `get_agent_card` 设置 `eager: true`。预加载工具定义不会执行工具。参见 [Antigravity、Codex 和 Pi 的接入与实测](docs/clients.md)。
 
 ## 工具契约
 
@@ -109,6 +111,7 @@ send_message(message="Hangzhou", context_id="C1", request_id="op-3")
 - `submitted`、`working` 表示仍在执行。再次调用 `get_task` 即可。等待超时或客户端停止等待不会自动取消远程任务。
 - `input_required`、`auth_required` 会立即结束等待。根据上游指引处理授权，避免将长期密钥作为普通聊天内容发送。
 - `completed`、`failed`、`canceled`、`rejected` 为终态。结果直接返回，可能包含 `message`、`artifacts`、`parts`、`files` 和 `file_warnings`。工具调用成功不代表远程任务成功，请检查 `status`。
+- 本地 CLI 有时会把同一段回复同时写进 `message` 和一个纯文本产物。此时 MCP 文本只保留 `message`，程序可从 `structuredContent` 读取完整产物和 ID。外部 A2A 的产物始终保留。
 - 上游直接返回 Message 时，工具返回 `completed` 和消息内容，不创建虚拟 `task_id`。
 - 有副作用的操作建议使用唯一 `request_id`。只有重试同一次提交时才复用它。若返回 `submission_unknown`，先核实远程状态，避免重复执行。
 

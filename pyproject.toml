@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "a2a-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Expose one A2A agent as a Streamable HTTP MCP server."
 readme = "README.md"
 requires-python = ">=3.11"

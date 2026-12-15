@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.4.0 · 2026-12-15
+
+- 无参数的 `get_agent_card` 工具描述也包含 Agent 级摘要，支持只预加载这一个工具。`get_agent_card` 和 `get_task` 提供只读提示。补充[三种客户端的接入示例与实测结果](docs/clients.md)。
+- 在 `send_message` 的工具描述中明确新任务、续聊、重试及长轮询的用法。压缩任务结果的 JSON 文本，本地 CLI 回复与唯一纯文本产物完全重复时只展示一份。完整产物仍可从 `structuredContent` 读取。
+- 修复本地 Pi 在第二个独立会话报错的问题。Pi 和 omp 按会话保存历史，按轮次启动进程。升级后不会自动导入旧的单会话历史，详见[会话说明](docs/operations.md#pi-和-omp-的会话)。
+- Antigravity CLI 在权限被拒且回复为空时，任务失败信息会指出权限问题，省去具体的命令、路径和参数。
+
 ## 0.3.0 · 2026-12-15
 
 - **接口变更**。`get_agent_card()` 的文本结果改为 Markdown。结构化结果保留 `name`、`description` 和可选的 `instructions`。依赖原始 A2A 字段或 `skills` 数组的客户端需要调整。
