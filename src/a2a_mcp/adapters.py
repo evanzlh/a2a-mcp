@@ -18,6 +18,25 @@ from a2a_adapter import (  # type: ignore[import-untyped]
 )
 from a2a_adapter.base_adapter import StreamEvent, default_state_dir  # type: ignore[import-untyped]
 from a2a_adapter.integrations.antigravity import AntigravityAdapter  # type: ignore[import-untyped]
+from a2a_adapter.integrations.deepseek_harness import (  # type: ignore[import-untyped]
+    DeepSeekHarnessAdapter,
+)
+
+
+class _DeepSeekHarness(DeepSeekHarnessAdapter):  # type: ignore[misc]
+    """Apply the bridge's child environment policy to the SDK-owned process."""
+
+    def __init__(self, *, env_vars: dict[str, str], **options: Any) -> None:
+        super().__init__(**options)
+        self.env_vars = env_vars
+
+    def _create_harness(self) -> Any:
+        harness = super()._create_harness()
+        # The SDK copies its environment overrides into the client at construction.
+        # Its lazy child has not started yet. Keep provider settings intact.
+        config = harness.client.config
+        config.env = {**(config.env or {}), **self.env_vars}
+        return harness
 
 
 class _Antigravity(AntigravityAdapter):  # type: ignore[misc]
@@ -112,4 +131,6 @@ def local_adapter(config: dict[str, Any]) -> BaseA2AAdapter:
         return _ContextSessions(config)
     if config["adapter"] == "antigravity":
         return _Antigravity(**{k: v for k, v in config.items() if k != "adapter"})
+    if config["adapter"] == "deepseek-harness":
+        return _DeepSeekHarness(**{k: v for k, v in config.items() if k != "adapter"})
     return load_adapter(config)

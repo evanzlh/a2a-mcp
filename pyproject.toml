@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "a2a-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Expose one A2A agent as a Streamable HTTP MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,9 @@ dependencies = [
     "starlette>=1.0,<2",
     "uvicorn>=0.35,<1",
 ]
+
+[project.optional-dependencies]
+dsh = ["a2a-adapter[deepseek-harness]==0.4.9"]
 
 [project.scripts]
 a2a-mcp = "a2a_mcp.cli:main"

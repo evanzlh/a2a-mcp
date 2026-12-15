@@ -38,6 +38,20 @@ if agy:
             print(json.dumps({"event":"step_update","step_update":{
                 "step_type":"agent_response","text_delta":chunk}}))
     print(json.dumps({"event":"result","result":result}))
+elif Path(sys.argv[0]).name in ("codebuddy", "cbc"):
+    print(json.dumps({"type":"system","subtype":"init","session_id":"private-id"}))
+    print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":"draft"}]}}))
+    result = {"type":"result","subtype":"success","session_id":"buddy-1","result":answer}
+    if prompt == "denied":
+        result.update(result="",permission_denials=[{"input":"private-name"}])
+    if prompt == "failed":
+        result.update(is_error=True,result="private-name")
+    if prompt == "resume failure":
+        with open("attempts","a") as log:
+            log.write("attempt")
+        sys.exit(1)
+    if prompt != "unfinished":
+        print(json.dumps(result))
 elif "--json" in sys.argv:
     print(json.dumps({"type":"thread.started","thread_id":"thread1"}))
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":answer}}))
@@ -71,6 +85,14 @@ def local_project(tmp_path, monkeypatch):
         ["codex", "--cwd", "/no/such/dir", "--executable", sys.executable],
         ["codex", "--executable", sys.executable, "--", "--json"],
         ["claude", "--executable", sys.executable, "--", "--output-format=text"],
+        ["codebuddy", "--executable", sys.executable, "--", "--output-format=json"],
+        ["codebuddy", "--executable", sys.executable, "--", "-rabc"],
+        ["codebuddy", "--executable", sys.executable, "--", "--session-id", "other"],
+        ["codebuddy", "--executable", sys.executable, "--", "--no-session-persistence"],
+        ["codebuddy", "--executable", sys.executable, "--", "--serve"],
+        ["codebuddy", "--executable", sys.executable, "--", "mcp"],
+        ["codebuddy", "--executable", sys.executable, "--model", "wrong-side"],
+        ["--url", "http://localhost:9001", "--profile", "sdk"],
     ],
 )
 def test_reject_invalid_source(args):
@@ -81,6 +103,9 @@ def test_reject_invalid_source(args):
 
 @pytest.mark.parametrize("name", DRIVERS)
 async def test_embedded_card(name, local_project, monkeypatch):
+    # Card discovery does not start any runtime or import the optional SDK.
+    if name == "dsh":
+        monkeypatch.setattr("a2a_mcp.local.find_spec", lambda _: object())
     monkeypatch.setenv("MCP_AUTH_TOKEN", "mcp-secret")
     cfg = parse_args([name, "--executable", sys.executable, "--cwd", str(local_project)])
     assert not cfg.a2a_token and cfg.mcp_token == "mcp-secret"
@@ -110,7 +135,7 @@ async def ready(proc, port):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and signal test")
-@pytest.mark.parametrize("kind", ["codex", "claude", "antigravity"])
+@pytest.mark.parametrize("kind", ["codex", "claude", "antigravity", "codebuddy"])
 async def test_managed_cli(kind, local_project, monkeypatch):
     executable = local_project.parent / DRIVERS[kind].command
     executable.write_text("#!/usr/bin/env python3\n" + FAKE)
@@ -176,9 +201,30 @@ async def test_managed_cli(kind, local_project, monkeypatch):
                 client, "send_message", message="next", context_id=task["context_id"]
             )
             result = await call(client, "get_task", task_id=follow["task_id"], wait_seconds=3)
-            sessions = {"codex": "thread1", "claude": "session1", "antigravity": "conversation1"}
+            sessions = {
+                "codex": "thread1",
+                "claude": "session1",
+                "antigravity": "conversation1",
+                "codebuddy": "buddy-1",
+            }
             assert sessions[kind] in json.loads(result["message"])["args"]
-            if kind == "antigravity":
+            if kind == "codebuddy":
+                assert reply["args"][-3:] == ["-p", "--output-format", "stream-json"]
+                assert json.loads(result["message"])["args"][-2:] == ["--resume", "buddy-1"]
+                for prompt in ("failed", "unfinished", "resume failure"):
+                    rejected = await call(
+                        client, "send_message", message=prompt, context_id=task["context_id"]
+                    )
+                    error = await call(
+                        client, "get_task", task_id=rejected["task_id"], wait_seconds=3
+                    )
+                    assert error["status"] == "failed"
+                    assert "private-name" not in str(error) and "draft" not in str(error)
+                assert (local_project / "attempts").read_text() == "attempt"
+                other = await call(client, "send_message", message="other")
+                fresh = await call(client, "get_task", task_id=other["task_id"], wait_seconds=3)
+                assert "--resume" not in json.loads(fresh["message"])["args"]
+            if kind in ("antigravity", "codebuddy"):
                 denied = await call(client, "send_message", message="denied")
                 failure = await call(client, "get_task", task_id=denied["task_id"], wait_seconds=3)
                 assert failure["status"] == "failed"
@@ -191,7 +237,7 @@ async def test_managed_cli(kind, local_project, monkeypatch):
                 while not await asyncio.to_thread(marker.exists):  # noqa: ASYNC110
                     await asyncio.sleep(0.02)
             pid = int(await asyncio.to_thread(marker.read_text))
-            if kind == "claude":
+            if kind in ("claude", "codebuddy"):
                 assert (await call(client, "cancel_task", task_id=hold["task_id"]))[
                     "status"
                 ] == "canceled"
@@ -203,6 +249,18 @@ async def test_managed_cli(kind, local_project, monkeypatch):
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable test")
+def test_codebuddy_fallback(local_project, monkeypatch):
+    executable = local_project / "cbc"
+    executable.write_text("#!/bin/sh\nexit 1\n")
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(local_project))
+    cfg = parse_args(["codebuddy"])
+    assert cfg.agent.command == (str(executable),)
+    with pytest.raises(SystemExit):
+        parse_args(["codebuddy", "--executable", "missing"])
 
 
 @pytest.mark.parametrize(

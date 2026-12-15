@@ -44,10 +44,17 @@ def read_instructions(value: str) -> str:
     return text
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("Expected a positive integer")
+    return number
+
+
 def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
-        description="Expose one local CLI agent or an existing A2A server at /mcp.",
+        description="Expose one local agent or an existing A2A server at /mcp.",
         usage="%(prog)s (AGENT | --url URL) [options] [-- AGENT_OPTIONS...]",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -55,10 +62,13 @@ def parse_args(argv: list[str] | None = None) -> Settings:
   a2a-mcp codex --port 8011 --cwd ./project
   a2a-mcp codex --description "Review code" --instructions ./AGENT.md
   a2a-mcp claude --port 8010 -- --model sonnet
+  a2a-mcp dsh --port 8013 --model deepseek-v4-flash
+  a2a-mcp codebuddy --port 8014
   a2a-mcp --url http://127.0.0.1:9011 --port 8011
 
-Pass native agent options after --. Use MCP_AUTH_TOKEN for inbound access
-and A2A_AUTH_TOKEN for an external upstream only.""",
+Pass native CLI options after --. For dsh use the SDK options above.
+Use MCP_AUTH_TOKEN for inbound access and A2A_AUTH_TOKEN for an external
+upstream only.""",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -70,6 +80,18 @@ and A2A_AUTH_TOKEN for an external upstream only.""",
     )
     local.add_argument("--executable", help="Agent executable path or command name")
     local.add_argument("--name", help="Agent Card name (default: product and directory)")
+    sdk = parser.add_argument_group("DeepSeek Harness SDK (dsh only, requires a2a-mcp[dsh])")
+    sdk_arguments = (
+        sdk.add_argument("--model", help="Harness model ID"),
+        sdk.add_argument("--provider", help="Harness model provider"),
+        sdk.add_argument("--profile", help="Harness profile (default: sdk)"),
+        sdk.add_argument("--dsh-home", help="Override the Harness state directory"),
+        sdk.add_argument("--reasoning-effort", help="Model reasoning effort"),
+        sdk.add_argument("--max-tokens", type=positive_int, help="Maximum output tokens"),
+        sdk.add_argument(
+            "--startup-timeout", type=positive_int, help="Runtime startup timeout in seconds"
+        ),
+    )
     parser.add_argument("--rpc-url", help="Override the A2A JSON-RPC endpoint")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9000)
@@ -124,6 +146,15 @@ and A2A_AUTH_TOKEN for an external upstream only.""",
     cwd = args.pop("cwd")
     executable = args.pop("executable")
     name = args.pop("name")
+    sdk_options = {}
+    for option in sdk_arguments:
+        value = args.pop(option.dest)
+        if value is not None:
+            if kind != "dsh":
+                parser.error(
+                    f"{option.option_strings[0]} requires dsh. Pass native CLI options after --."
+                )
+            sdk_options[option.dest] = value
     try:
         agent = None
         if kind:
@@ -134,7 +165,7 @@ and A2A_AUTH_TOKEN for an external upstream only.""",
                     "--native-files requires --url. Local agents receive file instructions in text."
                 )
             agent = LocalAgent.from_args(
-                parser, kind, cwd, executable, name, values[separator + 1 :]
+                parser, kind, cwd, executable, name, values[separator + 1 :], sdk_options
             )
             args["url"] = agent.url
         elif any(value is not None for value in (cwd, executable, name)) or separator < len(values):
