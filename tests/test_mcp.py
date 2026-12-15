@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -14,7 +15,15 @@ async def test_mcp_card_and_tasks(mode):
         assert set(tools) == {"get_agent_card", "send_message", "get_task", "cancel_task"}
         desc = tools["send_message"].description
         detail = "Details available only on the card."
-        assert "Answer test questions" in desc and detail not in desc
+        for name in ("get_agent_card", "send_message"):
+            assert "Bridge Test — Answer test questions" in tools[name].description
+        assert "get_agent_card" in desc and "wait_seconds" in desc
+        assert not tools["get_agent_card"].input_schema["properties"]
+        assert tools["get_agent_card"].annotations.read_only_hint
+        assert tools["get_agent_card"].annotations.open_world_hint is False
+        assert tools["get_task"].annotations.read_only_hint
+        for name in ("send_message", "cancel_task"):
+            assert not (tools[name].annotations and tools[name].annotations.read_only_hint)
         assert detail not in str(tools) and detail not in c.instructions
         result = await c.call_tool("get_agent_card", {})
         assert not result.is_error
@@ -35,7 +44,9 @@ async def test_mcp_card_and_tasks(mode):
         assert ask["message"] == "Which city?"
         reply = await call(c, "send_message", message="Shanghai", task_id=task)
         assert reply["task_id"] == task
-        done = await call(c, "get_task", task_id=task, wait_seconds=2)
+        complete = await c.call_tool("get_task", {"task_id": task, "wait_seconds": 2})
+        done = complete.structured_content
+        assert done["artifacts"] and json.loads(complete.content[0].text) == done
         assert done["message"] == "Got Shanghai"
         new = await call(c, "send_message", message="more", context_id=done["context_id"])
         assert new["task_id"] != task

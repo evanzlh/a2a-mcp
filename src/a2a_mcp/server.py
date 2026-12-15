@@ -1,5 +1,6 @@
 """One Streamable HTTP MCP endpoint for one upstream Agent Card."""
 
+import json
 import secrets
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from urllib.parse import urlsplit
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -29,6 +30,7 @@ Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$"
 Wait = Annotated[
     int, Field(ge=0, le=300, description="Wait up to this many seconds. Zero polls once.")
 ]
+TaskResult = Annotated[CallToolResult, Result]
 
 
 class Access:
@@ -70,11 +72,22 @@ class Access:
         await self.app(scope, receive, send)
 
 
-async def _call(operation: Awaitable[Result]) -> Result:
-    try:
-        return await operation
-    except BridgeError as exc:
-        raise ToolError(str(exc)) from None
+def _has_repeated_reply(result: Result) -> bool:
+    """Local CLI adapters can mirror the final message in one text artifact."""
+    artifacts = result.get("artifacts")
+    if not result.get("message") or not artifacts or len(artifacts) != 1:
+        return False
+    artifact = artifacts[0]
+    if artifact.get("name", "response") != "response" or artifact.keys() - {
+        "name",
+        "parts",
+        "artifactId",
+    }:
+        return False
+    parts = artifact.get("parts", [])
+    return all(part.keys() == {"text"} for part in parts) and (
+        "".join(part["text"] for part in parts) == result["message"]
+    )
 
 
 def make_server(bridge: Bridge) -> MCPServer[Any]:
@@ -84,10 +97,27 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
     server: MCPServer[Any] = MCPServer(
         name=profile.name,
         version=__version__,
-        instructions=f"{summary}. Delegate with send_message. Use get_agent_card for details.",
+        instructions=f"{summary}\nDelegate with send_message. Use get_agent_card for details.",
     )
 
-    @server.tool(description="Read this agent's Markdown guide when you need delegation details.")
+    async def task_reply(operation: Awaitable[Result]) -> CallToolResult:
+        try:
+            result = await operation
+        except BridgeError as exc:
+            raise ToolError(str(exc)) from None
+        # Text-only clients need one copy of the answer. Keep the full structured
+        # result (including the artifact ID) for programmatic consumers.
+        visible = result
+        if bridge.cfg.agent and _has_repeated_reply(result):
+            visible = {k: v for k, v in result.items() if k != "artifacts"}
+        text = json.dumps(visible, ensure_ascii=False, separators=(",", ":"))
+        return CallToolResult(content=[TextContent(text=text)], structured_content=result)
+
+    # Clients can preload just this zero-argument tool as a compact capability index.
+    @server.tool(
+        description=f"{summary}\nRead the Markdown guide if needed. Delegate via send_message.",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
     async def get_agent_card() -> Annotated[CallToolResult, AgentProfile]:
         return CallToolResult(
             content=[TextContent(text=markdown)],
@@ -95,9 +125,10 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         )
 
     send_description = (
-        f"{summary}. Send a task or question. Omit IDs for a new conversation, use context_id "
-        "for a follow-up or task_id to answer input_required. Use a unique request_id per "
-        "submission and reuse it only for an identical retry. Poll get_task if still working."
+        f"{summary}\nDelegate a task. See get_agent_card for details. "
+        "Omit context_id and task_id to start. Use context_id for follow-ups, task_id to answer "
+        "input_required. Use a unique request_id per submission and reuse it only on retry. "
+        "For submitted or working, call get_task with wait_seconds=30."
     )
     if bridge.transfers:
         store = bridge.transfers.store
@@ -129,8 +160,8 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             request_id: Identifier | None = None,
             files: Annotated[list[FileRef], Field(max_length=64)] | None = None,
             accept_files: bool = False,
-        ) -> Result:
-            return await _call(
+        ) -> TaskResult:
+            return await task_reply(
                 bridge.send(message, context_id, task_id, request_id, files, accept_files)
             )
     else:
@@ -141,21 +172,22 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             context_id: Identifier | None = None,
             task_id: Identifier | None = None,
             request_id: Identifier | None = None,
-        ) -> Result:
-            return await _call(bridge.send(message, context_id, task_id, request_id))
+        ) -> TaskResult:
+            return await task_reply(bridge.send(message, context_id, task_id, request_id))
 
     @server.tool(
         description=(
             "Get task status and results. Wait until completion, failure, cancellation or required "
             "input. A wait timeout does not cancel the task. Repeat if submitted or working."
-        )
+        ),
+        annotations=ToolAnnotations(read_only_hint=True),
     )
-    async def get_task(task_id: Identifier, wait_seconds: Wait = 0) -> Result:
-        return await _call(bridge.get(task_id, wait_seconds))
+    async def get_task(task_id: Identifier, wait_seconds: Wait = 0) -> TaskResult:
+        return await task_reply(bridge.get(task_id, wait_seconds))
 
     @server.tool(description="Request cancellation of the remote task. Check its returned status.")
-    async def cancel_task(task_id: Identifier) -> Result:
-        return await _call(bridge.cancel(task_id))
+    async def cancel_task(task_id: Identifier) -> TaskResult:
+        return await task_reply(bridge.cancel(task_id))
 
     return server
 
