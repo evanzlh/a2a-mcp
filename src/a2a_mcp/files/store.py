@@ -118,8 +118,11 @@ class FileStore:
     def blob(self, item: Item) -> Path:
         return self.private / f"{item.key}.blob"
 
-    def link(self, item: Item) -> Result:
-        result: Result = {"name": item.name, "ref": f"{self.cfg.base_url}/files/{item.key}"}
+    def link(self, item: Item, base_url: str | None = None) -> Result:
+        result: Result = {
+            "name": item.name,
+            "ref": f"{base_url or self.cfg.base_url}/files/{item.key}",
+        }
         if item.size is not None:
             result.update(
                 size=item.size,
@@ -141,7 +144,7 @@ class FileStore:
         self.exchanges[entry.key] = entry
         return entry
 
-    def prepare(self, filename: str, size: int | None) -> Result:
+    def prepare(self, filename: str, size: int | None, base_url: str | None = None) -> Result:
         try:
             validate_name(filename)
         except ValueError as exc:
@@ -163,8 +166,8 @@ class FileStore:
         self.save(item)
         self.items[item.key] = item
         return {
-            "upload_url": f"{self.cfg.base_url}/files/uploads/{item.upload}",
-            "file": self.link(item),
+            "upload_url": f"{base_url or self.cfg.base_url}/files/uploads/{item.upload}",
+            "file": self.link(item, base_url),
             "expires_in": seconds,
             "instructions": "HTTP PUT the raw file to upload_url once. After success pass file in send_message.files.",
         }

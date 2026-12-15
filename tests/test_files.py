@@ -243,3 +243,89 @@ async def test_staged_inputs_count_toward_quota(tmp_path):
     recovered.exchanges[ex.key].expires = 0
     recovered.sweep()
     assert recovered.used == 0
+
+
+@pytest.mark.parametrize("mode", ["http", "shared"])
+async def test_remote_port_file_urls(mode, tmp_path):
+    """Simulate the Host passed through by SSH, exercising both ports in one task."""
+    agent = FileAgent()
+    remote = "http://127.0.0.1:18011"
+    forwarded = {"host": "127.0.0.1:18011", "origin": remote}
+    async with (
+        gateway(
+            agent,
+            file_mode=mode,
+            file_dir=tmp_path,
+            ssh_reverse="host",
+            ssh_remote_port=18011,
+            mcp_token="secret",
+        ) as base,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+
+        async def tool(headers, name, **args):
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+            resp = await http.post(
+                base + "/mcp",
+                headers={
+                    **headers,
+                    "authorization": "Bearer secret",
+                    "accept": "application/json, text/event-stream",
+                },
+                json=req,
+            )
+            data = resp.raise_for_status().json()["result"]
+            assert not data.get("isError"), data
+            return data["structuredContent"]
+
+        assert (await http.post(base + "/mcp", headers=forwarded)).status_code == 401
+        assert (
+            await http.post(base + "/mcp", headers={"host": "127.0.0.1:18012"})
+        ).status_code == 421
+        p = await tool(forwarded, "prepare_upload", filename="sample.txt")
+        assert p["upload_url"].startswith(remote + "/files/uploads/")
+        assert p["file"]["ref"].startswith(remote + "/files/")
+        upload = await http.put(
+            p["upload_url"].replace(remote, base), headers=forwarded, content=b"sample"
+        )
+        assert upload.status_code == 201
+        assert upload.json()["ref"] == p["file"]["ref"]
+        task = await tool(
+            forwarded,
+            "send_message",
+            message="reverse",
+            request_id="shared",
+            files=[p["file"]],
+            accept_files=True,
+        )
+        local_ref = {**p["file"], "ref": p["file"]["ref"].replace(remote, base)}
+        retry = await tool(
+            {},
+            "send_message",
+            message="reverse",
+            request_id="shared",
+            files=[local_ref],
+            accept_files=True,
+        )
+        assert retry["task_id"] == task["task_id"]
+        args = {"task_id": task["task_id"], "wait_seconds": 4}
+        here, there = await asyncio.gather(
+            tool({}, "get_task", **args), tool(forwarded, "get_task", **args)
+        )
+        assert here["status"] == there["status"] == "completed", there
+        assert len(agent.calls) == 1
+        if mode == "http":
+            assert base + "/files/" in agent.calls[0] and agent.endpoint.startswith(
+                base + "/files/"
+            )
+        assert remote not in agent.calls[0]
+        assert len(here["files"]) == len(there["files"]) == 2
+        for local_file, remote_file in zip(here["files"], there["files"], strict=True):
+            assert remote_file["ref"].startswith(remote + "/files/")
+            assert remote_file["ref"].replace(remote, base) == local_file["ref"]
+            assert (await http.get(local_file["ref"], headers=forwarded)).content == b"elpmas"

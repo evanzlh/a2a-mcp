@@ -8,12 +8,14 @@ from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -31,6 +33,7 @@ Wait = Annotated[
     int, Field(ge=0, le=300, description="Wait up to this many seconds. Zero polls once.")
 ]
 TaskResult = Annotated[CallToolResult, Result]
+ToolContext = Context[Any, Request]
 
 
 class Access:
@@ -45,6 +48,8 @@ class Access:
         self.wildcard = cfg.host in ("0.0.0.0", "::") and not cfg.public_url
         self.origins = {f"{base.scheme}://{base.netloc}"}
         self.origins.update(f"http://{host}" for host in self.hosts if base.scheme == "http")
+        self.hosts.update(cfg.ssh_hosts)
+        self.origins.update(f"http://{host}" for host in cfg.ssh_hosts)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -100,11 +105,17 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         instructions=f"{summary}\nDelegate with send_message. Use get_agent_card for details.",
     )
 
-    async def task_reply(operation: Awaitable[Result]) -> CallToolResult:
+    def client_url(ctx: ToolContext) -> str:
+        request = ctx.request_context.request
+        return bridge.cfg.client_url(request.headers.get("host", "") if request else "")
+
+    async def task_reply(ctx: ToolContext, operation: Awaitable[Result]) -> CallToolResult:
         try:
             result = await operation
         except BridgeError as exc:
             raise ToolError(str(exc)) from None
+        if bridge.transfers:
+            result = bridge.transfers.client_result(result, client_url(ctx))
         # Text-only clients need one copy of the answer. Keep the full structured
         # result (including the artifact ID) for programmatic consumers.
         visible = result
@@ -140,10 +151,10 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             )
         )
         async def prepare_upload(
-            filename: str, size: Annotated[int, Field(ge=0)] | None = None
+            ctx: ToolContext, filename: str, size: Annotated[int, Field(ge=0)] | None = None
         ) -> Result:
             try:
-                return store.prepare(filename, size)
+                return store.prepare(filename, size, client_url(ctx))
             except BridgeError as exc:
                 raise ToolError(str(exc)) from None
 
@@ -154,6 +165,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             "Set accept_files=true to receive output file URLs.",
         )
         async def send_with_files(
+            ctx: ToolContext,
             message: Annotated[str, Field(min_length=1)],
             context_id: Identifier | None = None,
             task_id: Identifier | None = None,
@@ -162,18 +174,19 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             accept_files: bool = False,
         ) -> TaskResult:
             return await task_reply(
-                bridge.send(message, context_id, task_id, request_id, files, accept_files)
+                ctx, bridge.send(message, context_id, task_id, request_id, files, accept_files)
             )
     else:
 
         @server.tool(description=send_description)
         async def send_message(
+            ctx: ToolContext,
             message: Annotated[str, Field(min_length=1)],
             context_id: Identifier | None = None,
             task_id: Identifier | None = None,
             request_id: Identifier | None = None,
         ) -> TaskResult:
-            return await task_reply(bridge.send(message, context_id, task_id, request_id))
+            return await task_reply(ctx, bridge.send(message, context_id, task_id, request_id))
 
     @server.tool(
         description=(
@@ -182,12 +195,12 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         ),
         annotations=ToolAnnotations(read_only_hint=True),
     )
-    async def get_task(task_id: Identifier, wait_seconds: Wait = 0) -> TaskResult:
-        return await task_reply(bridge.get(task_id, wait_seconds))
+    async def get_task(ctx: ToolContext, task_id: Identifier, wait_seconds: Wait = 0) -> TaskResult:
+        return await task_reply(ctx, bridge.get(task_id, wait_seconds))
 
     @server.tool(description="Request cancellation of the remote task. Check its returned status.")
-    async def cancel_task(task_id: Identifier) -> TaskResult:
-        return await task_reply(bridge.cancel(task_id))
+    async def cancel_task(ctx: ToolContext, task_id: Identifier) -> TaskResult:
+        return await task_reply(ctx, bridge.cancel(task_id))
 
     return server
 

@@ -65,7 +65,8 @@ class FileRoutes:
                     item = await self.store.write(item, request.stream())
                 else:
                     item = await self._output(request, key)
-                return JSONResponse(self.store.link(item), status_code=201, headers=HEADERS)
+                base = self.store.cfg.client_url(request.headers.get("host", ""))
+                return JSONResponse(self.store.link(item, base), status_code=201, headers=HEADERS)
         except BridgeError as exc:
             status = 413 if "exceed" in str(exc) else 409
             raise HTTPException(status, str(exc)) from None

@@ -8,6 +8,7 @@ import os
 import stat
 import time
 from collections.abc import AsyncGenerator
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -75,6 +76,33 @@ class Transfers:
         self.store = store
         self.cfg = store.cfg
         self._publishing: dict[str, asyncio.Lock] = {}
+
+    def provider_inputs(self, files: list[FileRef]) -> list[FileRef]:
+        # Canonicalize before hashing the request and looking up the upload.
+        if not self.cfg.ssh_reverse:
+            return files
+        remote = f"{self.cfg.ssh_url}/files/"
+        base = f"{self.cfg.base_url}/files/"
+        return [
+            file.model_copy(update={"ref": base + file.ref.removeprefix(remote)})
+            if file.ref.startswith(remote)
+            else file
+            for file in files
+        ]
+
+    def client_result(self, result: Result, base_url: str) -> Result:
+        # Requests can be replayed or polled from either endpoint. Leave cached
+        # results, third-party links and arbitrary agent text untouched.
+        if base_url == self.cfg.base_url or not result.get("files"):
+            return result
+        result = deepcopy(result)
+        prefix = f"{self.cfg.base_url}/files/"
+        for field, entries in (("ref", result["files"]), ("url", _parts(result))):
+            for entry in entries:
+                ref = entry.get(field, "")
+                if ref.startswith(prefix) and ref[len(prefix) :] in self.store.items:
+                    entry[field] = f"{base_url}/files/{ref[len(prefix) :]}"
+        return result
 
     async def _input(self, ex: Exchange, file: FileRef) -> str:
         source = None

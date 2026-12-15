@@ -67,6 +67,8 @@ class Bridge:
         if not message.strip():
             raise BridgeError("message cannot be blank")
         attachments = files or []
+        if attachments and self.transfers:
+            attachments = self.transfers.provider_inputs(attachments)
         if not self.transfers and (attachments or accept_files):
             raise BridgeError("File exchange is disabled on this instance")
         payload = json.dumps(

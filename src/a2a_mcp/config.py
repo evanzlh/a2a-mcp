@@ -3,6 +3,7 @@
 import ipaddress
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -60,6 +61,8 @@ class Settings:
     native_files: bool = False
     agent: LocalAgent | None = None
     instructions: str | None = field(default=None, repr=False)
+    ssh_reverse: str | None = None
+    ssh_remote_port: int | None = None
 
     def __post_init__(self) -> None:
         if self.agent and (self.url != self.agent.url or self.rpc_url or self.a2a_token):
@@ -69,6 +72,13 @@ class Settings:
                 check_url(url)
         if not (0 < self.port <= 65535):
             raise ValueError("port must be between 1 and 65535")
+        if self.ssh_remote_port is not None:
+            if self.ssh_reverse is None:
+                raise ValueError("--ssh-remote-port requires --ssh-reverse")
+            if not 0 < self.ssh_remote_port <= 65535:
+                raise ValueError("--ssh-remote-port must be between 1 and 65535")
+        if self.ssh_reverse is not None:
+            self._check_ssh()
         for token in (self.mcp_token, self.a2a_token):
             if token is not None and (not token or any(not 33 <= ord(c) <= 126 for c in token)):
                 raise ValueError("Tokens must contain only visible ASCII characters")
@@ -106,3 +116,42 @@ class Settings:
     def base_url(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
         return (self.public_url or f"http://{host}:{self.port}").rstrip("/")
+
+    def _check_ssh(self) -> None:
+        # Accept SSH config aliases and IPv6 literals, never options or a command.
+        assert self.ssh_reverse is not None
+        user, sep, host = self.ssh_reverse.rpartition("@")
+        if sep and not re.fullmatch(r"[\w.][\w.-]*", user, re.ASCII):
+            raise ValueError("Invalid --ssh-reverse user. Use [user@]host or an SSH alias")
+        if not re.fullmatch(r"\w[\w.-]*", host, re.ASCII):
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                raise ValueError(
+                    "Invalid --ssh-reverse host. Use [user@]host or an SSH alias"
+                ) from None
+            if "%" in host:
+                raise ValueError("Use an SSH alias for a scoped IPv6 address")
+        if not self.mcp_token:
+            raise ValueError("Set MCP_AUTH_TOKEN before using --ssh-reverse")
+
+    @property
+    def remote_port(self) -> int:
+        return self.ssh_remote_port or self.port
+
+    @property
+    def ssh_url(self) -> str:
+        return f"http://127.0.0.1:{self.remote_port}"
+
+    @property
+    def ssh_hosts(self) -> set[str]:
+        if not self.ssh_reverse:
+            return set()
+        hosts = {f"{host}:{self.remote_port}" for host in ("127.0.0.1", "localhost")}
+        if self.remote_port == 80:
+            hosts.update(("127.0.0.1", "localhost"))
+        return hosts
+
+    def client_url(self, host: str) -> str:
+        # Only select a configured URL. Never put arbitrary Host data into a file capability.
+        return self.ssh_url if host in self.ssh_hosts else self.base_url

@@ -20,6 +20,7 @@ from . import __version__
 from .config import Settings
 from .local import DRIVERS, LocalAgent, PermissionMode
 from .server import application
+from .tunnel import TunnelError, supervise
 
 
 def byte_count(value: str) -> int:
@@ -61,6 +62,7 @@ def parse_args(argv: list[str] | None = None) -> Settings:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   a2a-mcp codex --port 8011 --cwd ./project
+  a2a-mcp codex --port 8011 --ssh-reverse user@server --ssh-remote-port 18011
   a2a-mcp codex --description "Review code" --instructions ./AGENT.md
   a2a-mcp claude --port 8010 -- --model sonnet
   a2a-mcp dsh --port 8013 --model deepseek-v4-flash
@@ -114,6 +116,19 @@ upstream only.""",
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--public-url", help="Public HTTP(S) base URL, without /mcp")
+    ssh = parser.add_argument_group("optional SSH reverse tunnel")
+    ssh.add_argument(
+        "--ssh-reverse",
+        metavar="[USER@]HOST",
+        help="Forward remote loopback to this MCP server via OpenSSH. Requires "
+        "MCP_AUTH_TOKEN, a known host key and non-interactive SSH login.",
+    )
+    ssh.add_argument(
+        "--ssh-remote-port",
+        type=int,
+        metavar="PORT",
+        help="Remote MCP listener (default: same as --port). Requires --ssh-reverse.",
+    )
     parser.add_argument("--description", help="Override the short tool description")
     parser.add_argument(
         "--instructions",
@@ -208,7 +223,28 @@ upstream only.""",
         parser.error(str(exc))
 
 
-class _LocalServer(uvicorn.Server):
+class _ManagedServer(uvicorn.Server):
+    tunnel: Settings | None = None
+    tunnel_error: TunnelError | None = None
+
+    async def _forward(self, cfg: Settings) -> None:
+        try:
+            await supervise(cfg)
+        except TunnelError as exc:
+            self.tunnel_error = exc
+        finally:
+            self.should_exit = True
+
+    async def main_loop(self) -> None:
+        # Uvicorn enters this loop only after the HTTP listener has bound.
+        if self.tunnel is None:
+            await super().main_loop()
+            return
+        async with asyncio.TaskGroup() as group:
+            worker = group.create_task(self._forward(self.tunnel))
+            await super().main_loop()
+            worker.cancel()
+
     @contextmanager
     def capture_signals(self) -> Iterator[None]:
         # Uvicorn normally re-raises SIGTERM before the outer application context
@@ -232,7 +268,7 @@ async def run(cfg: Settings) -> None:
             " The agent sandbox is disabled." if cfg.agent.kind in {"codex", "dsh"} else "",
         )
     async with application(cfg) as app:
-        server_type = _LocalServer if cfg.agent else uvicorn.Server
+        server_type = _ManagedServer if cfg.agent or cfg.ssh_reverse else uvicorn.Server
         server = server_type(
             uvicorn.Config(
                 app,
@@ -246,8 +282,12 @@ async def run(cfg: Settings) -> None:
         )
         if cfg.agent:
             print(f"Local agent: {cfg.agent.name} in {cfg.agent.cwd}", file=sys.stderr)
+        if cfg.ssh_reverse and isinstance(server, _ManagedServer):
+            server.tunnel = cfg
         print(f"MCP endpoint: {cfg.base_url}/mcp", file=sys.stderr, flush=True)
         await server.serve()
+        if isinstance(server, _ManagedServer) and server.tunnel_error:
+            raise SystemExit(f"SSH tunnel failed: {server.tunnel_error}")
         if not server.started:
             raise SystemExit(1)
 
