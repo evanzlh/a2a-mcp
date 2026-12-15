@@ -10,6 +10,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import get_args
 
 import uvicorn
 from a2a.utils.errors import A2AError
@@ -17,7 +18,7 @@ from httpx import HTTPError
 
 from . import __version__
 from .config import Settings
-from .local import DRIVERS, LocalAgent
+from .local import DRIVERS, LocalAgent, PermissionMode
 from .server import application
 
 
@@ -66,6 +67,9 @@ def parse_args(argv: list[str] | None = None) -> Settings:
   a2a-mcp codebuddy --port 8014
   a2a-mcp --url http://127.0.0.1:9011 --port 8011
 
+YOLO is available for codex, claude, antigravity, omp, dsh and codebuddy.
+CodeBuddy requires CODEBUDDY_IS_SANDBOX=1 in an isolated environment.
+
 Pass native CLI options after --. For dsh use the SDK options above.
 Use MCP_AUTH_TOKEN for inbound access and A2A_AUTH_TOKEN for an external
 upstream only.""",
@@ -80,6 +84,20 @@ upstream only.""",
     )
     local.add_argument("--executable", help="Agent executable path or command name")
     local.add_argument("--name", help="Agent Card name (default: product and directory)")
+    permissions = local.add_mutually_exclusive_group()
+    permissions.add_argument(
+        "--permission-mode",
+        choices=get_args(PermissionMode),
+        help="Keep the agent's own settings (default) or skip tool approvals for all "
+        "callers (yolo). Codex and DSH also disable their sandbox. Use only in isolation.",
+    )
+    permissions.add_argument(
+        "--yolo",
+        dest="permission_mode",
+        action="store_const",
+        const="yolo",
+        help="Alias for --permission-mode yolo",
+    )
     sdk = parser.add_argument_group("DeepSeek Harness SDK (dsh only, requires a2a-mcp[dsh])")
     sdk_arguments = (
         sdk.add_argument("--model", help="Harness model ID"),
@@ -146,6 +164,9 @@ upstream only.""",
     cwd = args.pop("cwd")
     executable = args.pop("executable")
     name = args.pop("name")
+    permission_mode = args.pop("permission_mode")
+    if not kind and permission_mode is not None:
+        parser.error("--permission-mode and --yolo require a local agent")
     sdk_options = {}
     for option in sdk_arguments:
         value = args.pop(option.dest)
@@ -165,7 +186,14 @@ upstream only.""",
                     "--native-files requires --url. Local agents receive file instructions in text."
                 )
             agent = LocalAgent.from_args(
-                parser, kind, cwd, executable, name, values[separator + 1 :], sdk_options
+                parser,
+                kind,
+                cwd,
+                executable,
+                name,
+                values[separator + 1 :],
+                sdk_options,
+                permission_mode=permission_mode or "default",
             )
             args["url"] = agent.url
         elif any(value is not None for value in (cwd, executable, name)) or separator < len(values):
@@ -196,6 +224,13 @@ class _LocalServer(uvicorn.Server):
 
 
 async def run(cfg: Settings) -> None:
+    if cfg.agent and cfg.agent.permission_mode == "yolo":
+        logging.warning(
+            "YOLO enabled for %s. All MCP callers can run tools without approval under "
+            "the server account.%s",
+            cfg.agent.kind,
+            " The agent sandbox is disabled." if cfg.agent.kind in {"codex", "dsh"} else "",
+        )
     async with application(cfg) as app:
         server_type = _LocalServer if cfg.agent else uvicorn.Server
         server = server_type(

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 from contextlib import aclosing
 from pathlib import Path
@@ -53,6 +54,16 @@ def validate_args(parser: argparse.ArgumentParser, args: list[str]) -> None:
             parser.error(f"CodeBuddy option {option!r} is managed by a2a-mcp")
 
 
+def validate_yolo(parser: argparse.ArgumentParser) -> None:
+    # CodeBuddy still requests HIGH/CRITICAL approvals with -y alone. Only
+    # the operator can declare that the runtime is already isolated.
+    if os.getenv("CODEBUDDY_IS_SANDBOX", "").lower() not in {"1", "true", "yes", "on"}:
+        parser.error(
+            "CodeBuddy yolo requires CODEBUDDY_IS_SANDBOX=1 in an isolated environment "
+            "to skip high-risk approvals. This variable does not create a sandbox."
+        )
+
+
 @register_adapter("codebuddy")
 class CodeBuddyAdapter(BaseA2AAdapter):  # type: ignore[misc]
     def __init__(
@@ -66,6 +77,7 @@ class CodeBuddyAdapter(BaseA2AAdapter):  # type: ignore[misc]
         name: str,
         description: str,
         skills: list[dict[str, Any]],
+        skip_permissions: bool = False,
     ) -> None:
         store = Path(default_state_dir("codebuddy", working_dir)) / "sessions.json"
         super().__init__(
@@ -74,7 +86,10 @@ class CodeBuddyAdapter(BaseA2AAdapter):  # type: ignore[misc]
             env_vars=env_vars,
             session_store_path=str(store),
         )
-        self.command = [codebuddy_path, *cli_args, "-p", "--output-format", "stream-json"]
+        self.command = [codebuddy_path, *cli_args]
+        if skip_permissions:
+            self.command.append("--dangerously-skip-permissions")
+        self.command.extend(["-p", "--output-format", "stream-json"])
         self.metadata = AdapterMetadata(name=name, description=description, skills=skills)
 
     def get_metadata(self) -> AdapterMetadata:

@@ -9,11 +9,50 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from . import codebuddy
+
+PermissionMode = Literal["default", "yolo"]
+
+# Leave native defaults (including the operator's environment) untouched unless
+# explicitly requested. An absent entry means there is no supported equivalent.
+_YOLO_OPTIONS: dict[str, dict[str, str | bool]] = {
+    "codex": {"bypass_approvals": True},
+    "claude": {"skip_permissions": True},
+    "antigravity": {"skip_permissions": True},
+    "codebuddy": {"skip_permissions": True},
+    "omp": {"approval_mode": "yolo"},
+    "dsh": {"permission_mode": "danger-full-access"},
+}
+
+
+def _validate_yolo(parser: argparse.ArgumentParser, kind: str, args: list[str]) -> None:
+    if kind not in _YOLO_OPTIONS:
+        parser.error(f"--permission-mode yolo is not supported for {kind}")
+    # Avoid sending duplicate or competing mode flags to a native CLI.
+    conflicts = {
+        "codex": {
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+            "--sandbox",
+            "--ask-for-approval",
+            "--approve-for-me",
+            "--not-so-yolo",
+            "--full-auto",
+        },
+        "claude": {"--dangerously-skip-permissions", "--permission-mode"},
+        "antigravity": {"--dangerously-skip-permissions", "--mode"},
+        "codebuddy": {"--dangerously-skip-permissions", "-y", "--permission-mode"},
+    }.get(kind, set())
+    for arg in args:
+        flag = arg.partition("=")[0]
+        if flag in conflicts or (kind == "codex" and flag.startswith(("-s", "-a"))):
+            parser.error(f"--permission-mode yolo conflicts with native {kind} option {flag!r}")
+    if kind == "codebuddy":
+        codebuddy.validate_yolo(parser)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +92,7 @@ class LocalAgent:
     args: tuple[str, ...] = field(repr=False)
     name: str
     sdk_options: dict[str, str | int] = field(default_factory=dict, repr=False)
+    permission_mode: PermissionMode = "default"
 
     @property
     def url(self) -> str:
@@ -69,11 +109,14 @@ class LocalAgent:
         name: str | None,
         args: list[str],
         sdk_options: dict[str, str | int],
+        permission_mode: PermissionMode = "default",
     ) -> "LocalAgent":
         # Keep the pinned adapter CLI's protected protocol/session flags in sync.
         from a2a_adapter.cli import _validate_agent_args  # type: ignore[import-untyped]
 
         driver = DRIVERS[kind]
+        if permission_mode == "yolo":
+            _validate_yolo(parser, kind, args)
         if driver.validate:
             driver.validate(parser, args)
         else:
@@ -90,7 +133,7 @@ class LocalAgent:
                 )
             # By default the SDK selects its bundled runtime, not a dsh command on PATH.
             if not executable:
-                return cls(kind, directory, (), (), label, sdk_options)
+                return cls(kind, directory, (), (), label, sdk_options, permission_mode)
         command = [executable or driver.command]
         if not executable and kind in {"pi", "omp"}:
             command = shlex.split(os.getenv(f"A2A_{kind.upper()}_COMMAND", driver.command))
@@ -106,7 +149,9 @@ class LocalAgent:
             )
         # Preserve symlinks: some multicall launchers dispatch by argv[0].
         command[0] = os.path.abspath(path)
-        return cls(kind, directory, tuple(command), tuple(args), label, sdk_options)
+        return cls(
+            kind, directory, tuple(command), tuple(args), label, sdk_options, permission_mode
+        )
 
     def _adapter_options(self, driver: _Driver) -> dict[str, Any]:
         if self.kind == "dsh":
@@ -137,6 +182,7 @@ class LocalAgent:
             {
                 "adapter": driver.adapter,
                 **self._adapter_options(driver),
+                **(_YOLO_OPTIONS[self.kind] if self.permission_mode == "yolo" else {}),
                 "name": self.name,
                 "description": text,
                 "skills": [

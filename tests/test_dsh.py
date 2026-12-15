@@ -1,7 +1,9 @@
 """DeepSeek Harness configuration and optional offline runtime integration."""
 
 import json
+import os
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -38,13 +40,17 @@ def test_dsh_invalid_args(monkeypatch, options):
         parse_args(["dsh", *options])
 
 
-async def test_sdk_configuration_and_child_secrets(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["default", "yolo"])
+async def test_sdk_configuration_and_child_secrets(tmp_path, monkeypatch, mode):
     monkeypatch.setattr("a2a_mcp.local.find_spec", lambda _: object())
     monkeypatch.setenv("MCP_AUTH_TOKEN", "private-a")
     monkeypatch.setenv("A2A_AUTH_TOKEN", "private-b")
+    monkeypatch.setenv("DSH_PERMISSION_MODE", "workspace-write")
     cfg = parse_args(
         [
             "dsh",
+            "--permission-mode",
+            mode,
             "--cwd",
             str(tmp_path),
             "--profile",
@@ -92,7 +98,14 @@ async def test_sdk_configuration_and_child_secrets(tmp_path, monkeypatch):
         assert (driver.max_tokens, driver.reasoning_effort) == (400, "high")
         assert (driver.timeout, driver.startup_timeout) == (42, 25)
         env = driver._create_harness().client.config.env
-        assert env == {"PROVIDER": "keep", "MCP_AUTH_TOKEN": "", "A2A_AUTH_TOKEN": ""}
+        expected = {"PROVIDER": "keep", "MCP_AUTH_TOKEN": "", "A2A_AUTH_TOKEN": ""}
+        if mode == "yolo":
+            expected["DSH_PERMISSION_MODE"] = "danger-full-access"
+        assert env == expected
+        assert os.environ["DSH_PERMISSION_MODE"] == "workspace-write"
+        for context in ["test", "../unsafe", "x" * 200]:
+            key = adapters.DeepSeekHarnessAdapter._session_key(context)
+            assert driver._session_key(context) == (f"yolo-{key}" if mode == "yolo" else key)
     assert driver._closed
 
 
@@ -100,9 +113,11 @@ async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
     """Run the real SDK and child against a local Messages endpoint with no provider key."""
     pytest.importorskip("deepseek_harness")
     requests = []
+    policies = []
 
     async def messages(request):
         body = await request.json()
+        policies.append(str([body.get("system"), body["messages"]]))
         prompts = [m["content"] for m in body["messages"] if m["role"] == "user"]
         requests.append(prompts)
         message = dict(
@@ -137,11 +152,22 @@ async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
     app = Starlette(routes=[Route("/v1/messages", messages, methods=["POST"])])
     monkeypatch.setenv("DEEPSEEK_API_KEY", "local-only")
     monkeypatch.setenv("DSH_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("DSH_PERMISSION_MODE", raising=False)
     monkeypatch.delenv("A2A_AUTH_TOKEN", raising=False)
-    async with serve(app) as url:
-        monkeypatch.setenv("DEEPSEEK_BASE_URL", url)
+
+    @asynccontextmanager
+    async def runtime(*options):
         cfg = parse_args(
-            ["dsh", "--cwd", str(tmp_path), "--poll-interval", "0.03", "--task-timeout", "20"]
+            [
+                "dsh",
+                "--cwd",
+                str(tmp_path),
+                "--poll-interval",
+                "0.03",
+                "--task-timeout",
+                "20",
+                *options,
+            ]
         )
         assert not cfg.agent.command
         async with connect(cfg) as upstream:
@@ -154,11 +180,28 @@ async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
                 return task["context_id"]
 
             try:
-                first = await ask("first-marker")
-                assert first != await ask("second-marker")
-                assert first == await ask("last-marker", first)
+                yield ask
             finally:
                 await bridge.close()
-    assert len(requests) == 3
+
+    async with serve(app) as url:
+        monkeypatch.setenv("DEEPSEEK_BASE_URL", url)
+        async with runtime() as ask:
+            first = await ask("first-marker")
+            assert first != await ask("second-marker")
+            assert first == await ask("last-marker", first)
+        # DSH persists permissions. Switch twice with the same state and context.
+        async with runtime("--yolo") as ask:
+            assert first == await ask("elevated-marker", first)
+            assert first == await ask("elevated-followup", first)
+        async with runtime("--permission-mode", "default") as ask:
+            assert first == await ask("normal-again", first)
+
+    assert len(requests) == 6
     assert "first-marker" not in str(requests[1])
     assert "first-marker" in str(requests[2]) and "second-marker" not in str(requests[2])
+    assert "first-marker" not in str(requests[3])
+    assert "elevated-marker" in str(requests[4])
+    assert "first-marker" in str(requests[5]) and "elevated-marker" not in str(requests[5])
+    for i, policy in enumerate(policies):
+        assert ("danger-full-access" if i in (3, 4) else "workspace-write") in policy

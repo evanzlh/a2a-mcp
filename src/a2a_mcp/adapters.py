@@ -26,9 +26,21 @@ from a2a_adapter.integrations.deepseek_harness import (  # type: ignore[import-u
 class _DeepSeekHarness(DeepSeekHarnessAdapter):  # type: ignore[misc]
     """Apply the bridge's child environment policy to the SDK-owned process."""
 
-    def __init__(self, *, env_vars: dict[str, str], **options: Any) -> None:
+    def __init__(
+        self, *, env_vars: dict[str, str], permission_mode: str | None = None, **options: Any
+    ) -> None:
         super().__init__(**options)
-        self.env_vars = env_vars
+        self.env_vars = dict(env_vars)
+        if permission_mode:
+            self.env_vars["DSH_PERMISSION_MODE"] = permission_mode
+
+    def _session_key(self, context_id: str | None) -> str:
+        # DSH restores saved permissions on resume. Keep default a2a-/a2ah-
+        # keys unchanged and put elevated sessions outside both namespaces.
+        key: str = super()._session_key(context_id)
+        if self.env_vars.get("DSH_PERMISSION_MODE") == "danger-full-access":
+            return f"yolo-{key}"
+        return key
 
     def _create_harness(self) -> Any:
         harness = super()._create_harness()

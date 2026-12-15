@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+from contextlib import asynccontextmanager
 
 import pytest
 from conftest import call
@@ -93,12 +94,54 @@ def local_project(tmp_path, monkeypatch):
         ["codebuddy", "--executable", sys.executable, "--", "mcp"],
         ["codebuddy", "--executable", sys.executable, "--model", "wrong-side"],
         ["--url", "http://localhost:9001", "--profile", "sdk"],
+        ["--url", "http://localhost:9001", "--yolo"],
+        ["--url", "http://localhost:9001", "--permission-mode", "default"],
+        ["codex", "--executable", sys.executable, "--permission-mode", "unknown"],
+        ["codex", "--executable", sys.executable, "--permission-mode", "default", "--yolo"],
     ],
 )
 def test_reject_invalid_source(args):
     with pytest.raises(SystemExit) as error:
         parse_args(args)
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("kind", ["pi", "openclaw"])
+def test_reject_unsupported_yolo(kind, capsys):
+    with pytest.raises(SystemExit):
+        parse_args([kind, "--executable", sys.executable, "--yolo"])
+    assert f"yolo is not supported for {kind}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("kind", "option"),
+    [
+        ("codex", "--sandbox=workspace-write"),
+        ("codex", "-sread-only"),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+        ("claude", "--permission-mode=plan"),
+        ("antigravity", "--mode=plan"),
+        ("codebuddy", "-y"),
+    ],
+)
+def test_reject_conflicting_native_modes(kind, option, capsys):
+    with pytest.raises(SystemExit):
+        parse_args([kind, "--executable", sys.executable, "--yolo", "--", option])
+    assert "conflicts with native" in capsys.readouterr().err
+
+
+def test_codebuddy_yolo_requires_isolation_declaration(monkeypatch, capsys):
+    monkeypatch.delenv("CODEBUDDY_IS_SANDBOX", raising=False)
+    with pytest.raises(SystemExit):
+        parse_args(["codebuddy", "--executable", sys.executable, "--yolo"])
+    assert "CODEBUDDY_IS_SANDBOX=1" in capsys.readouterr().err
+    assert "CODEBUDDY_IS_SANDBOX" not in os.environ
+
+
+def test_yolo_retains_mcp_auth_requirement(local_project, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(["codex", "--executable", sys.executable, "--yolo", "--host", "0.0.0.0"])
+    assert "MCP_AUTH_TOKEN" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", DRIVERS)
@@ -120,28 +163,53 @@ def unused_port():
         return sock.getsockname()[1]
 
 
-async def ready(proc, port):
-    async with asyncio.timeout(10):
-        while proc.returncode is None:
-            try:
-                _, writer = await asyncio.open_connection("127.0.0.1", port)
-            except OSError:
-                await asyncio.sleep(0.05)
-            else:
-                writer.close()
-                await writer.wait_closed()
-                return
-        raise AssertionError(f"CLI exited before startup with code {proc.returncode}")
+@asynccontextmanager
+async def running_cli(cli, kind, *options):
+    # The port can be claimed between selection and bind. Wait for *our*
+    # server's bind confirmation, never probe an unrelated listener.
+    for _ in range(3):
+        port = unused_port()
+        proc = await asyncio.create_subprocess_exec(
+            cli, kind, "--port", str(port), *options, stderr=asyncio.subprocess.PIPE
+        )
+        try:
+            log = bytearray()
+            async with asyncio.timeout(12):
+                async for line in proc.stderr:
+                    log.extend(line)
+                    if b"Uvicorn running on" in line:
+                        break
+                else:
+                    await proc.wait()
+                    if b"address already in use" in log.lower():
+                        continue
+                    raise AssertionError(log.decode(errors="replace"))
+            yield proc, port, log
+            return
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    raise AssertionError("Could not bind a test port after three attempts")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable and signal test")
 @pytest.mark.parametrize("kind", ["codex", "claude", "antigravity", "codebuddy"])
-async def test_managed_cli(kind, local_project, monkeypatch):
+@pytest.mark.parametrize("yolo", [False, True])
+async def test_managed_cli(kind, local_project, monkeypatch, yolo):
+    for key in (
+        "A2A_CODEX_BYPASS_APPROVALS",
+        "A2A_CODEX_SKIP_GIT_CHECK",
+        "A2A_CLAUDE_SKIP_PERMISSIONS",
+        "A2A_ANTIGRAVITY_SKIP_PERMISSIONS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    if kind == "codebuddy":
+        monkeypatch.setenv("CODEBUDDY_IS_SANDBOX", "1")
     executable = local_project.parent / DRIVERS[kind].command
     executable.write_text("#!/usr/bin/env python3\n" + FAKE)
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", str(local_project.parent) + os.pathsep + os.environ["PATH"])
-    port = unused_port()
     cli = os.environ.get("BRIDGE_UNDER_TEST", "a2a-mcp")
     # Never discover project files implicitly. Only Codex is given a public guide.
     guide = local_project / "AGENT.md"
@@ -150,13 +218,11 @@ async def test_managed_cli(kind, local_project, monkeypatch):
     markdown = "## 委派建议\n\n提供待审查的分支和测试步骤。\n"
     public.write_text(markdown, encoding="utf-8")
     options = ["--instructions", str(public)] if kind == "codex" else []
-    proc = await asyncio.create_subprocess_exec(
+    async with running_cli(
         cli,
         kind,
         "--cwd",
         str(local_project),
-        "--port",
-        str(port),
         "--poll-interval",
         "0.04",
         "--name",
@@ -164,12 +230,12 @@ async def test_managed_cli(kind, local_project, monkeypatch):
         "--description",
         "Only this project",
         *options,
+        *(["--yolo"] if yolo else []),
         "--",
         "--model",
         "one value",
-    )
-    try:
-        await ready(proc, port)
+    ) as (proc, port, log):
+        assert (b"YOLO enabled" in log) is yolo
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
             public.unlink()
             expected = {"name": "Managed agent", "description": "Only this project"}
@@ -208,6 +274,14 @@ async def test_managed_cli(kind, local_project, monkeypatch):
                 "codebuddy": "buddy-1",
             }
             assert sessions[kind] in json.loads(result["message"])["args"]
+            flag = (
+                "--dangerously-bypass-approvals-and-sandbox"
+                if kind == "codex"
+                else "--dangerously-skip-permissions"
+            )
+            for args in (reply["args"], json.loads(result["message"])["args"]):
+                assert args.count(flag) == int(yolo)
+                assert "--skip-git-repo-check" not in args
             if kind == "codebuddy":
                 assert reply["args"][-3:] == ["-p", "--output-format", "stream-json"]
                 assert json.loads(result["message"])["args"][-2:] == ["--resume", "buddy-1"]
@@ -245,10 +319,6 @@ async def test_managed_cli(kind, local_project, monkeypatch):
         assert await asyncio.wait_for(proc.wait(), 8) == 0
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX executable test")

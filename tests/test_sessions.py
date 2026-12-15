@@ -2,11 +2,13 @@
 
 import asyncio
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from a2a_adapter import CancelledByAdapterError
+from a2a_adapter.integrations.omp import OmpAdapter
 
 from a2a_mcp import adapters
 from a2a_mcp.bridge import Bridge
@@ -61,6 +63,34 @@ async def test_pi_rpc_reopens_only_the_requested_session(tmp_path, monkeypatch):
             assert follow["message"] == "first again"
         finally:
             await bridge.close()
+
+
+@pytest.mark.parametrize("mode", ["default", "yolo"])
+async def test_omp_approval_mode(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    cfg = parse_args(
+        ["omp", "--cwd", str(tmp_path), "--executable", sys.executable, "--permission-mode", mode]
+    )
+    commands = []
+
+    async def capture(worker, *args, **kwargs):
+        commands.append(worker._create_rpc()._build_args(worker.session_dir))
+        yield "ok"
+
+    monkeypatch.setattr(OmpAdapter, "stream", capture)
+    async with connect(cfg) as upstream:
+        bridge = Bridge(upstream)
+        try:
+            task = await bridge.send("first")
+            result = await bridge.get(task["task_id"], wait_seconds=5)
+            assert result["status"] == "completed", result
+        finally:
+            await bridge.close()
+    (command,) = commands
+    if mode == "yolo":
+        assert command[-2:] == ["--approval-mode", "yolo"]
+    else:
+        assert "--approval-mode" not in command
 
 
 @pytest.mark.parametrize("kind", ["pi", "omp"])
