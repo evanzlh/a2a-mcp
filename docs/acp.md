@@ -1,59 +1,41 @@
-# 实验性 ACP 直连
+# 从 0.x 迁移到 1.0
 
-`--acp` 使用 [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/initialization)。桥接器通过标准输入输出控制本机进程，客户端仍然只连接 MCP。默认的本地适配器和外部 A2A 服务入口保持独立。
+1.0 只保留一条执行路径。调用方通过 MCP 调用提供方，提供方按会话启动 [Agent Client Protocol](https://agentclientprotocol.com/) 标准输入输出进程。项目名和命令名保留 `a2a-mcp`。安装包已移除 `a2a-adapter` 和 `a2a-sdk`。
 
-```text
-客户端 Agent ── MCP /mcp ──► a2a-mcp ── ACP stdio ──► Agent 或适配器
-```
+## 升级前核对
 
-本分支按稳定版 `v0.8.0` 对照验证。请先阅读[兼容性结论和复现步骤](acp-validation.md)，尤其是服务重启和权限差异。
+| 现有用法 | 1.0 中的做法 |
+| --- | --- |
+| `a2a-mcp codex`、`claude`、`pi` | 命令名不变。提供方还需要 `codex-acp`、`claude-agent-acp`、`pi-acp` 中对应的程序。只装原 CLI 可能无法启动 |
+| `antigravity`、`omp`、`codebuddy`、`dsh`、`openclaw` | 预设调用各自的 ACP 入口。详见[启动命令表](../README.md#选择-agent) |
+| `--executable`、旧的 CLI 参数 | 用 `--acp COMMAND` 指定程序，`--` 之后写该 ACP 程序的参数。旧 CLI 的参数不会自动转换 |
+| DSH 的专用模型、状态和权限参数 | 使用 DSH 的原生配置、环境变量或 ACP 启动参数。可选依赖 `.[dsh]` 安装运行时。预设优先使用 PATH 上的 `dsh`。未设置 `DSH_HOME` 时，子进程使用 `<state-dir>/dsh` |
+| `--url`、`--rpc-url`、`A2A_AUTH_TOKEN` | 仅有 A2A 地址的服务无法直接接入。可在 Agent 所在机器运行 1.0，调用方改连它的 MCP 地址。必须继续接入纯 A2A 服务时请保留 `v0.8.0` |
+| `--poll-interval`、`--native-files` | 移除上游轮询和 A2A 文件部件。客户端沿用 `get_task` 长轮询和[文件引用](operations.md#文件交换) |
+| 读取 Agent Card 的技能或协议字段 | 用 `--name`、`--description` 和可选的 `--instructions` 声明能力。`get_agent_card` 只返回公开的委派信息 |
+| `send_message(task_id=...)` 续答 | 一次提交对应一次对话轮次。追问用 `context_id` 和新的 `request_id`。`task_id` 用于查询和取消 |
+| `--yolo` | 仅对本轮 ACP 审批自动选择 `allow_once`。不会自动修改 Agent 原生沙箱或授予永久权限 |
 
-## 运行
+## 验证升级
 
-在运行桥接器的机器上安装并登录所选程序。下面的命令在本分支根目录执行，选一条即可。可在分隔符前加 `--cwd /path/to/project` 替换工作目录。客户端填写 `http://127.0.0.1:8012/mcp`。
+1. 让 0.x 上的任务完成，保存需要的答复并下载产物。旧任务、会话和文件链接不会导入 1.0。
+2. 在提供方安装或更新所选 ACP 程序，配置登录和工作目录。先用另一个端口试运行。旧服务可以继续运行。
+3. 用 MCP 客户端发现工具，发送第一条消息，轮询到终态，再带 `context_id` 追问。若需要跨重启续聊，用相同的端口、状态目录和配置重启后再测一次。
+4. 核对[权限、文件和远程访问](operations.md)后，停用旧实例，按需复用原地址。回退时可从 [v0.8.0](https://github.com/evanzlh/a2a-mcp/tree/v0.8.0) 恢复旧部署及其配置。
 
-```bash
-uv run --locked a2a-mcp --acp agy --port 8012 -- acp
-uv run --locked a2a-mcp --acp codex-acp --port 8012 --acp-mode read-only
-uv run --locked a2a-mcp --acp claude-agent-acp --port 8012 --acp-mode default
-uv run --locked a2a-mcp --acp pi-acp --port 8012
-uv run --locked a2a-mcp --acp codebuddy --port 8012 -- --acp
-```
-
-DSH 可以使用本项目的可选运行时。先在提供方设置 `DEEPSEEK_API_KEY`。
-
-```bash
-DSH_HOME="$HOME/.dsh" uv run --locked --extra dsh a2a-mcp --acp dsh --port 8012 -- --profile acp
-```
-
-`--acp` 接一个可执行文件，`--` 后的参数原样传给它。启动时只检查命令是否可执行，首次提交时才握手和创建会话。登录失败等错误通过 `get_task` 返回。可用 `--name`、`--description`、`--instructions` 配置客户端看到的能力说明。
-
-适配器安装见 [Codex](https://github.com/agentclientprotocol/codex-acp)、[Claude](https://github.com/agentclientprotocol/claude-agent-acp)、[Pi](https://github.com/svkozak/pi-acp)。桥接器不会自动下载安装这些程序。其他支持 ACP v1 stdio 的命令也可以试用。
-
-## 任务与进度
-
-1. 用 `send_message(message="...", request_id="...")` 提交。返回的 `working` 代表桥接器已接收，包含 `task_id` 和 `context_id`。
-2. 用 `get_task(task_id="...", wait_seconds=30)` 等待终态。超时只结束本次等待。若仍在执行，`message` 可能包含工具调用次数、最近的类别和状态。工具事件不会提前唤醒长轮询。需要即时查看时用 `wait_seconds=0`。
-3. 完成后 `message` 包含本轮 ACP 助手文本。它可能包括适配器发出的版本提示或警告。进度摘要只采用工具类别和状态，不发布思考、原始参数或工具输出。Agent 自己写进回复的内容会原样返回。
-4. 用上次返回的 `context_id` 续聊，每轮都会得到新的任务 ID。ACP 模式不接收带 `task_id` 的追问或审批答复。取消使用 `cancel_task`，桥接器尝试发送 `session/cancel` 并关闭该会话的子进程。在 POSIX 系统上，桥接器还会清理同一进程组内的辅助进程。自行脱离进程组的命令和已发生的外部操作不在取消范围内。
-
-文件交换沿用[现有的 HTTP 和共享目录方式](../README.md#双向文件)，通过文本向 Worker 提供文件指引。`--native-files` 仅适用于外部 A2A。跨设备访问仍可使用[SSH 反向隧道](operations.md#ssh-反向隧道)。
-
-## 权限与隔离
-
-- 为每个会话单独启动进程，隔离会话历史与取消信号。进程仍能按本机权限访问同一工作目录、环境与账号。桥接器从传给子进程的环境中移除 `MCP_AUTH_TOKEN` 和 `A2A_AUTH_TOKEN`。
-- 默认对 ACP 的 `session/request_permission` 选择 `reject_once`。显式加 `--yolo` 时选择 `allow_once`，对所有调用方生效。没有对应单次选项就取消请求。桥接器不会选择永久授权，也不会为此更改系统沙箱。
-- `get_task` 的可选字段 `permission_denied: true` 表示本轮至少有一次发给桥接器的工具审批未获批准。若 Agent 在被拒后仍给出答复，任务可能是 `completed`。需要交付文件时应同时检查 `files` 和文件内容。
-- Harness 可能自动批准某些操作。需要固定原生模式时用 `--acp-mode ID`，桥接器在发送提示前要求 `session/set_mode` 成功。不同程序的模式 ID 和权限含义不同。请在受控环境中验证。
-- 暂无人工审批转发、跨重启会话恢复或实时推送。每个会话一次只接受一轮请求，多个会话可并行。达到 `--max-concurrent` 时，新会话会回收最久未使用的空闲进程。所有进程都忙时拒绝新任务。回收后旧任务仍可查。
-- 对于已完成的会话，若 Agent 声明支持恢复，桥接器在有效期内保留其会话标识。续聊时优先使用 `session/resume`，只支持 `session/load` 时忽略回放的旧消息。Agent 不支持恢复、恢复失败或上下文已过期时会明确报错。不会自动重发提示或改用空白会话。
-- 结果与空闲会话保留到 `--request-ttl` 指定的秒数，默认 3600 秒，服务重启会清空。任务记录上限为 1024 条，单次文本回复上限为 2,097,152 个字符。大文件请通过文件交换返回。
-
-## 离线验证
+在 1.0 源码目录使用以下示例，不改变全局安装。
 
 ```bash
-uv run --locked pytest -q tests/test_acp.py
-uv run --locked --extra dsh pytest -q tests/test_dsh.py -k direct_acp
+uv run --locked a2a-mcp codex --port 18011 --cwd . --acp-mode read-only
 ```
 
-第一组测试用独立的 stdio 进程模拟 ACP Agent，通过真实 MCP HTTP 服务覆盖委派、续聊、审批策略、取消和双向文件交换。第二组用本地模拟模型服务驱动真实 DSH 运行时。两组都无需模型账号。
+## 自定义 Agent
+
+任何提供兼容 ACP stdio 入口的程序都可直接尝试接入。程序与参数分别传入，桥接器不解析 shell 命令。比如以下命令会在指定工作目录执行 `/opt/bin/my-agent acp --profile review`。
+
+```bash
+a2a-mcp --acp /opt/bin/my-agent --port 8011 --cwd ./project \
+  --description "按团队规范复核代码" -- acp --profile review
+```
+
+程序应支持 ACP v1 初始化、创建会话、文本提示及助手文本更新，标准输出只写协议帧。需要工具进度时发送 ACP 工具事件。需要回收或重启后续聊时，提供可持久化的 `session/resume` 或 `session/load`。桥接器不实现供 Agent 反向调用的终端或文件系统，也不代理交互式登录。无账号示例见 [demo_agent.py](../examples/demo_agent.py)。

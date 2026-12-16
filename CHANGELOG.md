@@ -1,5 +1,13 @@
 # 版本记录
 
+## 1.0.0 · 2026-12-16
+
+- **破坏性变更**　提供方统一使用 ACP stdio，移除 `a2a-adapter`、`a2a-sdk`、外部 A2A 地址接入及旧专用适配器。升级请先阅读[迁移说明](docs/acp.md)。
+- 保留八个 Agent 命令预设，增加 `--acp COMMAND` 和 `--acp-mode`。Codex、Claude Code、Pi 需要安装相应的 ACP 程序。
+- 每轮异步提交产生独立任务。可用 `get_task` 等待结果、查看工具活动摘要。带 `context_id` 续聊，支持恢复的 Agent 可在进程回收和服务重启后继续已完成的会话。
+- 默认拒绝 ACP 审批，`--yolo` 只自动允许单次操作。保留原生沙箱。返回 `permission_denied` 帮助调用方核对实际结果。
+- 保留 HTTP 和共享目录双向文件、SSH 反向隧道及能力摘要。重启时关闭旧任务的上传入口，已交付文件可继续按原期限下载。
+
 ## 0.8.0 · 2026-12-15
 
 - 开启文件交换后，`get_agent_card` 的工具描述标明支持文件收发，`send_message` 引导客户端上传本地文件、传递引用并按需请求文件产物。
@@ -14,7 +22,7 @@
 
 ## 0.6.0 · 2026-12-15
 
-- 新增服务端启动参数 `--permission-mode default|yolo`，`--yolo` 用于免人工审批执行。默认保留原有配置。支持 Codex、Claude Code、Antigravity、omp、DSH 和已声明隔离环境的 CodeBuddy，详见[权限模式](docs/operations.md#权限模式)。
+- 新增服务端启动参数 `--permission-mode default|yolo`，`--yolo` 用于免人工审批执行。默认保留原有配置。支持 Codex、Claude Code、Antigravity、omp、DSH 和已声明隔离环境的 CodeBuddy，详见[权限模式](https://github.com/evanzlh/a2a-mcp/blob/v0.8.0/docs/operations.md#权限模式)。
 - DSH 按权限模式分开保存会话，切回默认模式时不会恢复由 `--yolo` 创建的高权限会话。Codex 与 DSH 的 YOLO 模式还会关闭各自的命令沙箱。
 - 服务启动时提示 YOLO 风险。对不支持的 Agent、冲突的原生参数和外部 A2A 服务给出启动错误。MCP 协议、鉴权和工具参数保持不变。
 
@@ -22,13 +30,13 @@
 
 - 新增 `a2a-mcp codebuddy`，支持腾讯 CodeBuddy CLI 的 `codebuddy` 和 `cbc` 命令。按会话保存恢复标识，只公开最终答复，恢复失败时不自动重发任务。
 - 新增 `a2a-mcp dsh`，通过可选依赖 `.[dsh]` 使用 DeepSeek Harness SDK 和内置运行时。支持独立持久会话、任务取消和模型参数配置，启动子进程时清空桥接认证变量。
-- 增加[本地适配器开发说明](docs/adapters.md)和[启动示例](docs/operations.md#本地模式)。继续使用 `a2a-adapter 0.4.9`，MCP 工具契约保持不变。
+- 增加[本地适配器开发说明](https://github.com/evanzlh/a2a-mcp/blob/v0.8.0/docs/adapters.md)和[启动示例](https://github.com/evanzlh/a2a-mcp/blob/v0.8.0/docs/operations.md#本地模式)。继续使用 `a2a-adapter 0.4.9`，MCP 工具契约保持不变。
 
 ## 0.4.0 · 2026-12-15
 
 - 无参数的 `get_agent_card` 工具描述也包含 Agent 级摘要，支持只预加载这一个工具。`get_agent_card` 和 `get_task` 提供只读提示。补充[三种客户端的接入示例与实测结果](docs/clients.md)。
 - 在 `send_message` 的工具描述中明确新任务、续聊、重试及长轮询的用法。压缩任务结果的 JSON 文本，本地 CLI 回复与唯一纯文本产物完全重复时只展示一份。完整产物仍可从 `structuredContent` 读取。
-- 修复本地 Pi 在第二个独立会话报错的问题。Pi 和 omp 按会话保存历史，按轮次启动进程。升级后不会自动导入旧的单会话历史，详见[会话说明](docs/operations.md#pi-和-omp-的会话)。
+- 修复本地 Pi 在第二个独立会话报错的问题。Pi 和 omp 按会话保存历史，按轮次启动进程。升级后不会自动导入旧的单会话历史，详见[会话说明](https://github.com/evanzlh/a2a-mcp/blob/v0.8.0/docs/operations.md#pi-和-omp-的会话)。
 - Antigravity CLI 在权限被拒且回复为空时，任务失败信息会指出权限问题，省去具体的命令、路径和参数。
 
 ## 0.3.0 · 2026-12-15
