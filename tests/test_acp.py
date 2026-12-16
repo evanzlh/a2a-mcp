@@ -1,6 +1,7 @@
 """Drive the experimental backend through MCP and an independent ACP subprocess."""
 
 import asyncio
+import os
 import socket
 import sys
 from contextlib import asynccontextmanager
@@ -140,6 +141,9 @@ async def test_acp_permission_policy(tmp_path, args, answer):
         task = await bridge.send("permission")
         res = await bridge.get(task["task_id"], 5)
         assert res["message"] == f"1 unspecified id-{answer}"
+        assert res.get("permission_denied", False) == (answer == "reject_once")
+        next_task = await bridge.send("ok", task["context_id"])
+        assert "permission_denied" not in await bridge.get(next_task["task_id"], 5)
 
 
 @pytest.mark.parametrize(("args", "text"), [([], "exit"), (["--acp-mode", "bad"], "do not run")])
@@ -164,9 +168,10 @@ async def test_acp_eviction(tmp_path):
             await bridge.send("stale", a["context_id"])
 
 
-async def test_acp_shared_files(tmp_path):
+@pytest.mark.parametrize("transfer", ["shared", "http"])
+async def test_acp_files(tmp_path, transfer):
     async with (
-        gateway(tmp_path, "--file-mode", "shared", "--file-dir", str(tmp_path / "store")) as base,
+        gateway(tmp_path, "--file-mode", transfer, "--file-dir", str(tmp_path / "store")) as base,
         Client(base + "/mcp") as client,
     ):
         upload = await call(client, "prepare_upload", filename="input.bin")
@@ -180,6 +185,7 @@ async def test_acp_shared_files(tmp_path):
         assert res["message"] == "1 unspecified published"
         (file,) = res["files"]
         assert file["name"] == "out.txt"
+        assert "HTTP GET" in res["instructions"]
         async with httpx.AsyncClient(trust_env=False) as http:
             response = await http.get(file["ref"])
             assert response.content == b"tupni-pca"
@@ -212,3 +218,138 @@ async def test_acp_shutdown_cancels_active_session(tmp_path):
         task = await bridge.send("hold")
         await wait_progress(bridge, task)
     assert (tmp_path / "canceled").exists()
+
+
+@pytest.mark.parametrize("capability", ["load", "resume", "broken"])
+async def test_acp_restore_evicted_context(tmp_path, monkeypatch, capability):
+    monkeypatch.setenv("TEST_ACP_VARIANT", capability)
+    async with backend(config(tmp_path, "--max-concurrent", "1", "--acp-mode", "review")) as bridge:
+        a = await bridge.send("first")
+        await bridge.get(a["task_id"], 5)
+        b = await bridge.send("another")
+        await bridge.get(b["task_id"], 5)
+        c = await bridge.send("continued", a["context_id"])
+        result = await bridge.get(c["task_id"], 5)
+        assert result["context_id"] == a["context_id"]
+        if capability == "broken":
+            assert result["status"] == "failed" and "restore" in result["message"]
+            assert "NOT_FOR_CLIENTS" not in str(result)
+        else:
+            assert result["message"] == "2 review continued"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+async def test_acp_cancel_stops_helper(tmp_path):
+    async with backend(config(tmp_path)) as bridge:
+        task = await bridge.send("child")
+        await wait_progress(bridge, task)
+        assert (await bridge.cancel(task["task_id"]))["status"] == "canceled"
+        assert (tmp_path / "canceled").exists()
+        await asyncio.sleep(1.2)
+        assert not (tmp_path / "survived").exists()
+
+
+@pytest.mark.parametrize(("variant", "message"), [("auth", "authentication"), ("v2", "version")])
+async def test_acp_handshake_failures(tmp_path, monkeypatch, variant, message):
+    monkeypatch.setenv("TEST_ACP_VARIANT", variant)
+    async with backend(config(tmp_path)) as bridge:
+        task = await bridge.send("never")
+        result = await bridge.get(task["task_id"], 5)
+        assert result["status"] == "failed" and message in result["message"]
+        assert "NOT_FOR_CLIENTS" not in str(result)
+
+
+async def test_acp_duplicate_submit_and_disconnected_waiter(tmp_path):
+    async with backend(config(tmp_path)) as bridge:
+        replies = await asyncio.gather(*(bridge.send("hold", request_id="same") for _ in range(32)))
+        task = replies[0]
+        assert all(item == task for item in replies)
+        await wait_progress(bridge, task)
+        waiter = asyncio.create_task(bridge.get(task["task_id"], 10))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert await bridge.send("hold", request_id="same") == task
+        assert (await bridge.get(task["task_id"]))["status"] == "working"
+        assert (await bridge.cancel(task["task_id"]))["status"] == "canceled"
+
+
+async def test_acp_never_grants_permanent_access(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_ACP_VARIANT", "permanent")
+    async with backend(config(tmp_path, "--yolo")) as bridge:
+        task = await bridge.send("permission")
+        result = await bridge.get(task["task_id"], 5)
+        assert result["permission_denied"] and result["message"].endswith("cancelled")
+
+
+@pytest.mark.parametrize(
+    ("reason", "state"),
+    [("refusal", "failed"), ("max_tokens", "failed"), ("cancelled", "canceled")],
+)
+async def test_acp_stop_reason(tmp_path, monkeypatch, reason, state):
+    monkeypatch.setenv("TEST_ACP_VARIANT", reason)
+    async with backend(config(tmp_path)) as bridge:
+        task = await bridge.send("partial")
+        result = await bridge.get(task["task_id"], 5)
+        assert result["status"] == state
+        assert "partial" not in result["message"]
+
+
+async def test_acp_oversize_reply_and_recovery(tmp_path):
+    async with backend(config(tmp_path)) as bridge:
+        first = await bridge.send("large")
+        result = await bridge.get(first["task_id"], 5)
+        assert result["status"] == "failed" and "too large" in result["message"]
+        second = await bridge.send("ok", first["context_id"])
+        assert (await bridge.get(second["task_id"], 5))["message"] == "2 unspecified ok"
+
+
+async def test_acp_and_url_can_load_without_adapter():
+    # conftest imports the adapter to provide an independent A2A fixture.
+    # Check import isolation in a fresh Python process.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        """
+import sys
+sys.modules['a2a_adapter'] = None
+from a2a_mcp.cli import parse_args
+from a2a_mcp.acp_backend import AcpBackend
+from a2a_mcp.server import application
+parse_args(['--acp',sys.executable])
+parse_args(['--url','http://localhost:19001'])
+""",
+    )
+    assert await process.wait() == 0
+
+
+async def test_acp_full_capacity_replay_and_history_bound(tmp_path):
+    from a2a_mcp.acp_backend import _MAX_TASKS
+
+    workers = 8
+    cfg = config(tmp_path, "--max-concurrent", str(workers), "--rate-limit", str(_MAX_TASKS + 1))
+    async with backend(cfg) as bridge:
+
+        async def sequence(index):
+            context = None
+            for turn, key in enumerate(range(index, _MAX_TASKS, workers), 1):
+                message = f"worker-{index}-{key}"
+                a, b = await asyncio.gather(
+                    bridge.send(message, context, request_id=message),
+                    bridge.send(message, context, request_id=message),
+                )
+                assert a == b
+                context = context or a["context_id"]
+                assert a["context_id"] == context
+                result = await bridge.get(a["task_id"], 5)
+                assert result["message"] == f"{turn} unspecified {message}"
+
+        async with asyncio.TaskGroup() as group:
+            for index in range(workers):
+                group.create_task(sequence(index))
+        assert len(bridge.upstream.turns) == _MAX_TASKS
+        assert len(bridge.upstream.jobs) == workers
+        with pytest.raises(BridgeError, match="history is full"):
+            await bridge.send("overflow")
+    assert not bridge.upstream.jobs

@@ -105,7 +105,10 @@ class Limits:
             self._recent.popleft()
         if len(self._recent) >= self.cfg.rate_limit:
             raise BridgeError("Submission rate limit reached. Try again later.")
-        if len(self._pending) + len(self._active) >= self.cfg.max_concurrent:
+        # A completed submission can still be queued for its done callback.
+        # Its worker already has a slot in _active. Never charge it twice.
+        pending = sum(not task.done() for task in self._pending)
+        if pending + len(self._active) >= self.cfg.max_concurrent:
             raise BridgeError("Agent is busy. Try again after a running task completes.")
         if key and len(self._requests) >= 10000:
             raise BridgeError("Request cache full. Try again later.")

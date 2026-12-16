@@ -205,7 +205,12 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         description=(
             "Get task status and results. Wait until completion, failure, cancellation or required "
             "input. A wait timeout does not cancel the task. Repeat if submitted or working."
-            + (" While working, message may summarize recent tool activity." if acp else "")
+            + (
+                " While working, message may summarize recent tool activity. "
+                "permission_denied=true means at least one tool request was denied."
+                if acp
+                else ""
+            )
         ),
         annotations=ToolAnnotations(read_only_hint=True),
     )

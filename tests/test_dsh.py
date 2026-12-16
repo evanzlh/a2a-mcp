@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ from starlette.routing import Route
 from a2a_mcp import adapters
 from a2a_mcp.bridge import Bridge
 from a2a_mcp.cli import parse_args
+from a2a_mcp.limits import BridgeError
 from a2a_mcp.upstream import connect
 
 
@@ -161,12 +163,13 @@ async def local_model(tmp_path, monkeypatch):
         yield requests, policies
 
 
-async def test_dsh_direct_acp(tmp_path, local_model):
-    from pathlib import Path
-
-    requests, _ = local_model
+@pytest.mark.parametrize("options", [[], ["--yolo"]])
+async def test_dsh_direct_acp(tmp_path, local_model, options):
+    requests, policies = local_model
     executable = Path(sys.executable).with_name("dsh")
-    cfg = parse_args(["--acp", str(executable), "--cwd", str(tmp_path), "--", "--profile", "acp"])
+    cfg = parse_args(
+        ["--acp", str(executable), "--cwd", str(tmp_path), *options, "--", "--profile", "acp"]
+    )
     async with connect(cfg) as backend:
         bridge = Bridge(backend)
         try:
@@ -179,6 +182,54 @@ async def test_dsh_direct_acp(tmp_path, local_model):
         finally:
             await bridge.close()
     assert "acp-one" in str(requests[-1]) and "acp-two" in str(requests[-1])
+    # ACP permission responses must never implicitly disable the native sandbox.
+    assert all("workspace-write" in policy for policy in policies)
+    assert all("danger-full-access" not in policy for policy in policies)
+
+
+async def test_dsh_direct_acp_resume_after_eviction(tmp_path, local_model):
+    requests, _ = local_model
+    executable = Path(sys.executable).with_name("dsh")
+    cfg = parse_args(
+        [
+            "--acp",
+            str(executable),
+            "--cwd",
+            str(tmp_path),
+            "--max-concurrent",
+            "1",
+            "--",
+            "--profile",
+            "acp",
+        ]
+    )
+    async with connect(cfg) as backend:
+        bridge = Bridge(backend)
+        try:
+            context = None
+            for message in ("original", "unrelated", "followup"):
+                task = await bridge.send(
+                    message, context_id=context if message == "followup" else None
+                )
+                result = await bridge.get(task["task_id"], wait_seconds=20)
+                assert result["status"] == "completed" and result["message"] == "ok", result
+                if message == "original":
+                    context = task["context_id"]
+        finally:
+            await bridge.close()
+    assert "original" in str(requests[-1]) and "unrelated" not in str(requests[-1])
+    assert "followup" in str(requests[-1])
+
+    # A fresh bridge has no trusted context-to-session mapping, even with the
+    # same DSH_HOME. It must never silently replace history with a fresh chat.
+    async with connect(cfg) as restarted:
+        bridge = Bridge(restarted)
+        try:
+            with pytest.raises(BridgeError, match="expired"):
+                await bridge.send("after restart", context_id=context)
+        finally:
+            await bridge.close()
+    assert len(requests) == 3
 
 
 async def test_dsh_bundled_runtime(tmp_path, local_model):

@@ -5,7 +5,7 @@ import hashlib
 import os
 import shlex
 import shutil
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-
-from . import codebuddy
 
 PermissionMode = Literal["default", "yolo"]
 
@@ -53,7 +51,9 @@ def _validate_yolo(parser: argparse.ArgumentParser, kind: str, args: list[str]) 
         if flag in conflicts or (kind == "codex" and flag.startswith(("-s", "-a"))):
             parser.error(f"--permission-mode yolo conflicts with native {kind} option {flag!r}")
     if kind == "codebuddy":
-        codebuddy.validate_yolo(parser)
+        from .codebuddy import validate_yolo
+
+        validate_yolo(parser)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +62,6 @@ class _Driver:
     command: str
     adapter: str
     executable_param: str
-    validate: Callable[[argparse.ArgumentParser, list[str]], None] | None = None
     fallback: str | None = None
 
 
@@ -78,7 +77,6 @@ DRIVERS = {
         "codebuddy",
         "codebuddy",
         "codebuddy_path",
-        validate=codebuddy.validate_args,
         fallback="cbc",
     ),
     "dsh": _Driver("DeepSeek Harness", "dsh", "deepseek-harness", "dsh_bin"),
@@ -136,8 +134,10 @@ class LocalAgent:
         driver = DRIVERS[kind]
         if permission_mode == "yolo":
             _validate_yolo(parser, kind, args)
-        if driver.validate:
-            driver.validate(parser, args)
+        if kind == "codebuddy":
+            from .codebuddy import validate_args
+
+            validate_args(parser, args)
         else:
             _validate_agent_args(parser, kind, args)
         directory = (cwd or Path.cwd()).expanduser().resolve()

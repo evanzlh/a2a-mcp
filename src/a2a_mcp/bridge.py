@@ -16,6 +16,7 @@ from a2a.utils.errors import (
 from .files.exchange import FileRef, Transfers
 from .files.store import Exchange, FileStore
 from .limits import BridgeError, Limits, Result
+from .local import AcpAgent
 from .upstream import AuthenticationError, Backend, Reply, render
 
 
@@ -48,6 +49,8 @@ class Bridge:
             if not ex and self.transfers:
                 ex = self.transfers.store.for_task(reply.id)
         result = render(reply)
+        if isinstance(self.cfg.agent, AcpAgent) and "permission_denied" in reply.metadata:
+            result["permission_denied"] = True
         if self.transfers:
             try:
                 await self.transfers.attach(reply, result, ex)
