@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .local import LocalAgent
+from .local import AcpAgent, LocalAgent
 
 
 def check_url(url: str, *, query: bool = False) -> None:
@@ -59,7 +59,7 @@ class Settings:
     max_file_size: int = 100 * 1024**2
     storage_limit: int = 1024**3
     native_files: bool = False
-    agent: LocalAgent | None = None
+    agent: LocalAgent | AcpAgent | None = None
     instructions: str | None = field(default=None, repr=False)
     ssh_reverse: str | None = None
     ssh_remote_port: int | None = None
@@ -67,6 +67,8 @@ class Settings:
     def __post_init__(self) -> None:
         if self.agent and (self.url != self.agent.url or self.rpc_url or self.a2a_token):
             raise ValueError("Local agents cannot use an external A2A endpoint or credentials")
+        if self.agent and self.native_files:
+            raise ValueError("--native-files requires an external A2A server")
         for url in [self.url, self.public_url, self.rpc_url]:
             if url is not None:
                 check_url(url)

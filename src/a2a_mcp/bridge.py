@@ -16,11 +16,11 @@ from a2a.utils.errors import (
 from .files.exchange import FileRef, Transfers
 from .files.store import Exchange, FileStore
 from .limits import BridgeError, Limits, Result
-from .upstream import AuthenticationError, Reply, Upstream, render
+from .upstream import AuthenticationError, Backend, Reply, render
 
 
 class Bridge:
-    def __init__(self, upstream: Upstream) -> None:
+    def __init__(self, upstream: Backend) -> None:
         self.upstream = upstream
         self.cfg = upstream.cfg
         self.limits = Limits(upstream, self._finished)
@@ -94,6 +94,8 @@ class Bridge:
             try:
                 async with asyncio.timeout(self.cfg.request_timeout):
                     reply = await self.upstream.send(parts, context_id, task_id, request_id)
+            except BridgeError:
+                raise
             except AuthenticationError as exc:
                 raise BridgeError(str(exc)) from None
             except TaskNotFoundError:

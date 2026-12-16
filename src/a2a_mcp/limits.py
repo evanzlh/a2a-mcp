@@ -11,7 +11,7 @@ from typing import Any
 from a2a.types import a2a_pb2 as a2a
 from a2a.utils.errors import TaskNotFoundError
 
-from .upstream import RUNNING, Upstream
+from .upstream import RUNNING, Backend
 
 log = logging.getLogger(__name__)
 Result = dict[str, Any]
@@ -31,7 +31,7 @@ class Entry:
 class Limits:
     """Owned by a single event loop. Admission has no await points."""
 
-    def __init__(self, upstream: Upstream, finished: Callable[[a2a.Task], Awaitable[None]]) -> None:
+    def __init__(self, upstream: Backend, finished: Callable[[a2a.Task], Awaitable[None]]) -> None:
         self._finished = finished
         self.upstream = upstream
         self.cfg = upstream.cfg

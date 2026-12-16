@@ -26,6 +26,7 @@ from .config import Settings
 from .files.exchange import FileRef
 from .files.routes import FileRoutes
 from .limits import BridgeError, Result
+from .local import AcpAgent
 from .upstream import connect
 
 Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$")]
@@ -139,10 +140,16 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             structured_content=profile.model_dump(exclude_none=True),
         )
 
+    acp = isinstance(bridge.cfg.agent, AcpAgent)
+    follow_up = (
+        "Use context_id for follow-ups while the session is live. Always omit task_id."
+        if acp
+        else "Use context_id for follow-ups, task_id to answer input_required."
+    )
     send_description = (
         f"{summary}\nDelegate a task. See get_agent_card for details. "
-        "Omit context_id and task_id to start. Use context_id for follow-ups, task_id to answer "
-        "input_required. Use a unique request_id per submission and reuse it only on retry. "
+        f"Omit context_id and task_id to start. {follow_up} "
+        "Use a unique request_id per submission and reuse it only on retry. "
         "For submitted or working, call get_task with wait_seconds=30."
     )
     if bridge.transfers:
@@ -198,6 +205,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         description=(
             "Get task status and results. Wait until completion, failure, cancellation or required "
             "input. A wait timeout does not cancel the task. Repeat if submitted or working."
+            + (" While working, message may summarize recent tool activity." if acp else "")
         ),
         annotations=ToolAnnotations(read_only_hint=True),
     )

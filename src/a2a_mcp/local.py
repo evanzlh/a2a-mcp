@@ -1,6 +1,7 @@
 """Manage local A2A adapters without opening an internal network listener."""
 
 import argparse
+import hashlib
 import os
 import shlex
 import shutil
@@ -82,6 +83,24 @@ DRIVERS = {
     ),
     "dsh": _Driver("DeepSeek Harness", "dsh", "deepseek-harness", "dsh_bin"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class AcpAgent:
+    """An operator-supplied ACP stdio command. Never accept argv from MCP."""
+
+    cwd: Path
+    command: tuple[str, ...] = field(repr=False)
+    name: str
+    permission_mode: PermissionMode = "default"
+    mode: str | None = None
+    kind = "acp"
+
+    @property
+    def url(self) -> str:
+        # Only used to namespace local file storage, never for network access.
+        identity = hashlib.sha256(os.fsencode("\0".join(self.command))).hexdigest()
+        return f"http://{identity[:32]}.acp.invalid"
 
 
 @dataclass(frozen=True, slots=True)

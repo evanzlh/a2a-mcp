@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from copy import deepcopy
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -17,6 +17,7 @@ from a2a.utils.errors import A2AError
 from google.protobuf.json_format import MessageToDict, ParseError
 
 from .config import Settings, check_url
+from .local import AcpAgent
 
 Reply = a2a.Message | a2a.Task
 RUNNING = {a2a.TASK_STATE_SUBMITTED, a2a.TASK_STATE_WORKING}
@@ -45,8 +46,37 @@ def _endpoint(cfg: Settings, advertised: str) -> str:
     return target
 
 
+class Backend(Protocol):
+    """The bridge uses A2A value objects without requiring an A2A transport."""
+
+    cfg: Settings
+    card: dict[str, Any]
+
+    async def send(
+        self,
+        parts: list[a2a.Part],
+        context_id: str | None,
+        task_id: str | None,
+        request_id: str | None,
+    ) -> Reply: ...
+
+    async def snapshot(self, task_id: str) -> a2a.Task: ...
+    async def get(self, task_id: str, wait_seconds: float = 0) -> a2a.Task: ...
+    async def cancel(self, task_id: str) -> a2a.Task: ...
+
+
 @asynccontextmanager
-async def connect(cfg: Settings) -> AsyncIterator["Upstream"]:
+async def connect(cfg: Settings) -> AsyncIterator[Backend]:
+    if isinstance(cfg.agent, AcpAgent):
+        from .acp_backend import AcpBackend
+
+        backend = AcpBackend(cfg, cfg.agent)
+        try:
+            yield backend
+        finally:
+            await backend.close()
+        return
+
     headers = {"Authorization": f"Bearer {cfg.a2a_token}"} if cfg.a2a_token else {}
     local = cfg.agent.transport(cfg.task_timeout, cfg.description) if cfg.agent else nullcontext()
     async with (

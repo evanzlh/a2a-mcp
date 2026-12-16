@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 from collections.abc import Iterator
@@ -18,7 +19,7 @@ from httpx import HTTPError
 
 from . import __version__
 from .config import Settings
-from .local import DRIVERS, LocalAgent, PermissionMode
+from .local import DRIVERS, AcpAgent, LocalAgent, PermissionMode
 from .server import application
 from .tunnel import TunnelError, supervise
 
@@ -57,7 +58,7 @@ def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
         description="Expose one local agent or an existing A2A server at /mcp.",
-        usage="%(prog)s (AGENT | --url URL) [options] [-- AGENT_OPTIONS...]",
+        usage="%(prog)s (AGENT | --acp COMMAND | --url URL) [options] [-- AGENT_OPTIONS...]",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
@@ -67,10 +68,15 @@ def parse_args(argv: list[str] | None = None) -> Settings:
   a2a-mcp claude --port 8010 -- --model sonnet
   a2a-mcp dsh --port 8013 --model deepseek-v4-flash
   a2a-mcp codebuddy --port 8014
+  a2a-mcp --acp codex-acp --port 8011
+  a2a-mcp --acp agy --port 8012 -- acp
+  a2a-mcp --acp dsh --port 8013 -- --profile acp
   a2a-mcp --url http://127.0.0.1:9011 --port 8011
 
 YOLO is available for codex, claude, antigravity, omp, dsh and codebuddy.
 CodeBuddy requires CODEBUDDY_IS_SANDBOX=1 in an isolated environment.
+With --acp, YOLO selects allow_once for permission requests only.
+Use --acp-mode to set the harness session mode explicitly.
 
 Pass native CLI options after --. For dsh use the SDK options above.
 Use MCP_AUTH_TOKEN for inbound access and A2A_AUTH_TOKEN for an external
@@ -80,7 +86,13 @@ upstream only.""",
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("agent", nargs="?", choices=tuple(DRIVERS), help="Managed local agent")
     source.add_argument("--url", help="Existing A2A base URL or full Agent Card JSON URL")
+    source.add_argument(
+        "--acp",
+        metavar="COMMAND",
+        help="Experimental ACP stdio executable. Pass its arguments after --.",
+    )
     local = parser.add_argument_group("managed local agent")
+    local.add_argument("--acp-mode", help="Require this ACP session mode before any prompt")
     local.add_argument(
         "--cwd", type=Path, help="Agent working directory (default: current directory)"
     )
@@ -176,11 +188,15 @@ upstream only.""",
     separator = values.index("--") if "--" in values else len(values)
     args = vars(parser.parse_args(values[:separator]))
     kind = args.pop("agent")
+    acp = args.pop("acp")
+    acp_mode = args.pop("acp_mode")
+    if acp_mode is not None and (acp is None or not acp_mode.strip()):
+        parser.error("--acp-mode requires --acp and a non-empty mode ID")
     cwd = args.pop("cwd")
     executable = args.pop("executable")
     name = args.pop("name")
     permission_mode = args.pop("permission_mode")
-    if not kind and permission_mode is not None:
+    if not kind and acp is None and permission_mode is not None:
         parser.error("--permission-mode and --yolo require a local agent")
     sdk_options = {}
     for option in sdk_arguments:
@@ -192,24 +208,41 @@ upstream only.""",
                 )
             sdk_options[option.dest] = value
     try:
-        agent = None
-        if kind:
+        agent: LocalAgent | AcpAgent | None = None
+        if kind or acp is not None:
             if args["rpc_url"]:
                 parser.error("--rpc-url requires --url")
             if args["native_files"]:
                 parser.error(
                     "--native-files requires --url. Local agents receive file instructions in text."
                 )
-            agent = LocalAgent.from_args(
-                parser,
-                kind,
-                cwd,
-                executable,
-                name,
-                values[separator + 1 :],
-                sdk_options,
-                permission_mode=permission_mode or "default",
-            )
+            if acp is not None:
+                if executable is not None:
+                    parser.error("Use --acp COMMAND without --executable")
+                directory = (cwd or Path.cwd()).expanduser().resolve()
+                if not directory.is_dir():
+                    parser.error(f"--cwd is not a directory: {directory}")
+                path = shutil.which(os.path.expanduser(acp))
+                if not path:
+                    parser.error(f"ACP executable not found: {acp}")
+                agent = AcpAgent(
+                    directory,
+                    (os.path.abspath(path), *values[separator + 1 :]),
+                    name or f"{Path(path).name} ({directory.name})",
+                    permission_mode or "default",
+                    acp_mode,
+                )
+            else:
+                agent = LocalAgent.from_args(
+                    parser,
+                    kind,
+                    cwd,
+                    executable,
+                    name,
+                    values[separator + 1 :],
+                    sdk_options,
+                    permission_mode=permission_mode or "default",
+                )
             args["url"] = agent.url
         elif any(value is not None for value in (cwd, executable, name)) or separator < len(values):
             parser.error("--cwd, --executable, --name and native arguments require a local agent")
