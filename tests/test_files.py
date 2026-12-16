@@ -10,6 +10,7 @@ from mcp import Client
 from a2a_mcp.config import Settings
 from a2a_mcp.files.store import FileStore
 from a2a_mcp.limits import BridgeError
+from a2a_mcp.server import application
 
 
 def prompts(cwd):
@@ -123,6 +124,19 @@ async def test_invalid_files(tmp_path):
         p2 = await call(c, "prepare_upload", filename="ok")
         assert (await h.put(p2["upload_url"], content=b"x" * 3)).status_code == 413
         assert (await h.put(p2["upload_url"], content=b"x" * 2)).status_code == 201
+
+
+async def test_crash_closes_unfinished_output_uploads(tmp_path):
+    cfg = Settings(worker(tmp_path), file_mode="http", file_dir=tmp_path)
+    exchange = FileStore(cfg).new_exchange(True)
+    async with (
+        application(cfg) as app,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.base_url) as client,
+    ):
+        response = await client.post(
+            f"/files/exchanges/{exchange.key}", files={"file": ("late.txt", b"unexpected")}
+        )
+        assert response.status_code == 404
 
 
 async def test_storage_recovery(tmp_path):

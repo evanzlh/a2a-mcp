@@ -1,7 +1,7 @@
 """Instance-local file capabilities. Tokens, never user paths, address stored bytes.
 
 Only the owning event loop mutates the indexes. Byte transfers use worker threads.
-Small atomic manifests allow references and task associations to survive a restart.
+Atomic manifests keep download references valid across restarts.
 """
 
 import asyncio
@@ -83,6 +83,10 @@ class FileStore:
             self.inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.items = self._load("item", Item)
         self.exchanges = self._load("exchange", Exchange)
+        # No running task survives a restart. A crash may have left an output
+        # URL open, even though its task can never collect another result.
+        for exchange in self.exchanges.values():
+            exchange.sealed = True
         self.busy: set[str] = set()
         self.staged = 0
         self.used = sum(item.size or 0 for item in self.items.values())
