@@ -63,6 +63,7 @@ class Turn:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     state: Status = "working"
     message: str = ""
+    accepts_files: bool = False
     denied: bool = False
     checkpointed: bool = False
     session_warning: str = ""

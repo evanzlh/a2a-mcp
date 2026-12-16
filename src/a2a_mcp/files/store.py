@@ -187,10 +187,19 @@ class FileStore:
             if item.exchange == ex.key and item.size is not None and item.expires > time.time()
         ]
 
-    async def stage_input(self, ex: Exchange, name: str, chunks: AsyncIterable[bytes]) -> Path:
+    async def stage_input(
+        self,
+        ex: Exchange,
+        name: str,
+        chunks: AsyncIterable[bytes],
+        *,
+        expected_size: int | None = None,
+        expected_hash: str | None = None,
+    ) -> Path:
         """Stage shared inputs with the same per-file and aggregate limits as uploads."""
         target = self.shared / ex.key / "input" / name
         # Exclusive creation also prevents reusing a previous turn's input name.
+        digest = hashlib.sha256() if expected_hash else None
         stream = await asyncio.to_thread(target.open, "xb")
         size = 0
         try:
@@ -198,7 +207,13 @@ class FileStore:
                 async for chunk in chunks:
                     self._reserve(size, len(chunk))
                     size += len(chunk)
+                    if digest:
+                        digest.update(chunk)
                     await asyncio.to_thread(stream.write, chunk)
+            if expected_size is not None and size != expected_size:
+                raise BridgeError("Input size mismatch")
+            if expected_hash and digest and digest.hexdigest() != expected_hash.lower():
+                raise BridgeError("Input hash mismatch")
             if ex.expires <= time.time():
                 raise BridgeError("Exchange expired")
             ex.input_size += size

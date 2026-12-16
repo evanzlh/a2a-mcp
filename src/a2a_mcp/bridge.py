@@ -42,7 +42,7 @@ class Bridge:
 
     async def _result(self, turn: Turn) -> Result:
         result = turn.snapshot()
-        if self.transfers and turn.done.is_set():
+        if self.transfers and turn.accepts_files and turn.done.is_set():
             try:
                 await self.transfers.attach(result)
             except OSError:
@@ -83,6 +83,7 @@ class Bridge:
                 # Task IDs are process-local. Associate the exchange in memory,
                 # with no fallible I/O after the worker has accepted the prompt.
                 ex.task = turn.task_id
+                turn.accepts_files = accept_files
             else:
                 turn = self.backend.send(message, context_id)
             self.limits.retain(request_id, float("inf"))

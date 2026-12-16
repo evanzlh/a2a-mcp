@@ -347,3 +347,44 @@ async def test_retry_same_submission_after_input_becomes_available(tmp_path):
         assert first == second
         result = await call(client, "get_task", task_id=first["task_id"], wait_seconds=5)
         assert result["status"] == "completed" and len(prompts(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("metadata", [{"size": 500}, {"sha256": "0" * 64}])
+async def test_mismatched_input_metadata_never_reaches_agent(tmp_path, managed, metadata):
+    async with (
+        gateway(trace=tmp_path, file_mode="shared", file_dir=tmp_path) as base,
+        Client(base + "/mcp") as client,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+        if managed:
+            upload = await call(client, "prepare_upload", filename="data.txt")
+            assert (await http.put(upload["upload_url"], content=b"abc")).status_code == 201
+            file = upload["file"]
+        else:
+            source = tmp_path / "inbox" / "data.txt"
+            await asyncio.to_thread(source.write_bytes, b"abc")
+            file = {"name": source.name, "ref": source.as_uri()}
+        args = dict(message="file", files=[{**file, **metadata}], accept_files=True)
+        result = await client.call_tool("send_message", args)
+        assert result.is_error and "mismatch" in result.content[0].text
+        assert not (tmp_path / "calls.log").exists()
+
+
+async def test_expired_outputs_are_reported_before_task_expires(tmp_path):
+    from conftest import backend
+
+    cfg = Settings(worker(tmp_path), file_mode="http", file_dir=tmp_path)
+    async with backend(cfg) as bridge:
+        sent = await bridge.send("no files", accept_files=True)
+        task = await bridge.get(sent["task_id"], 5)
+        assert "file_warnings" in task
+        store = bridge.transfers.store
+        exchange = next(iter(store.exchanges.values()))
+        exchange.expires = 0
+        store.sweep()
+        expired = await bridge.get(sent["task_id"])
+        assert expired["status"] == "completed" and "files" not in expired
+        assert "expired" in expired["file_warnings"][0]
+        plain = await bridge.send("plain")
+        assert "file_warnings" not in await bridge.get(plain["task_id"], 5)

@@ -101,6 +101,8 @@ class Transfers:
             blob = self.store.items.get(file.ref[len(prefix) :])
             if not blob or blob.size is None or blob.expires <= time.time():
                 raise BridgeError("Input not uploaded or expired")
+            if file.size is not None and blob.size != file.size:
+                raise BridgeError("Input size mismatch")
             if file.sha256 and blob.sha256 != file.sha256.lower():
                 raise BridgeError("Input hash mismatch")
             source = self.store.blob(blob)
@@ -115,7 +117,11 @@ class Transfers:
         if source and self.cfg.file_mode == "shared":
             try:
                 dest = await self.store.stage_input(
-                    ex, file.name, _read(source.parent, source.name)
+                    ex,
+                    file.name,
+                    _read(source.parent, source.name),
+                    expected_size=file.size,
+                    expected_hash=file.sha256,
                 )
             except OSError:
                 raise BridgeError(
@@ -181,7 +187,8 @@ class Transfers:
 
     async def attach(self, result: Result) -> None:
         ex = self.store.for_task(result["task_id"])
-        if not ex or not ex.output:
+        if not ex:
+            result["file_warnings"] = ["Output file exchange expired."]
             return
         lock = self._publishing.setdefault(ex.key, asyncio.Lock())
         async with lock:
