@@ -109,7 +109,8 @@ async def test_sdk_configuration_and_child_secrets(tmp_path, monkeypatch, mode):
     assert driver._closed
 
 
-async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
+@pytest.fixture
+async def local_model(tmp_path, monkeypatch):
     """Run the real SDK and child against a local Messages endpoint with no provider key."""
     pytest.importorskip("deepseek_harness")
     requests = []
@@ -155,6 +156,34 @@ async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
     monkeypatch.delenv("DSH_PERMISSION_MODE", raising=False)
     monkeypatch.delenv("A2A_AUTH_TOKEN", raising=False)
 
+    async with serve(app) as url:
+        monkeypatch.setenv("DEEPSEEK_BASE_URL", url)
+        yield requests, policies
+
+
+async def test_dsh_direct_acp(tmp_path, local_model):
+    from pathlib import Path
+
+    requests, _ = local_model
+    executable = Path(sys.executable).with_name("dsh")
+    cfg = parse_args(["--acp", str(executable), "--cwd", str(tmp_path), "--", "--profile", "acp"])
+    async with connect(cfg) as backend:
+        bridge = Bridge(backend)
+        try:
+            context = None
+            for prompt in ("acp-one", "acp-two"):
+                task = await bridge.send(prompt, context_id=context)
+                result = await bridge.get(task["task_id"], wait_seconds=20)
+                assert result["status"] == "completed" and result["message"] == "ok", result
+                context = result["context_id"]
+        finally:
+            await bridge.close()
+    assert "acp-one" in str(requests[-1]) and "acp-two" in str(requests[-1])
+
+
+async def test_dsh_bundled_runtime(tmp_path, local_model):
+    requests, policies = local_model
+
     @asynccontextmanager
     async def runtime(*options):
         cfg = parse_args(
@@ -184,19 +213,16 @@ async def test_dsh_bundled_runtime(tmp_path, monkeypatch):
             finally:
                 await bridge.close()
 
-    async with serve(app) as url:
-        monkeypatch.setenv("DEEPSEEK_BASE_URL", url)
-        async with runtime() as ask:
-            first = await ask("first-marker")
-            assert first != await ask("second-marker")
-            assert first == await ask("last-marker", first)
-        # DSH persists permissions. Switch twice with the same state and context.
-        async with runtime("--yolo") as ask:
-            assert first == await ask("elevated-marker", first)
-            assert first == await ask("elevated-followup", first)
-        async with runtime("--permission-mode", "default") as ask:
-            assert first == await ask("normal-again", first)
-
+    async with runtime() as ask:
+        first = await ask("first-marker")
+        assert first != await ask("second-marker")
+        assert first == await ask("last-marker", first)
+    # DSH persists permissions. Switch twice with the same state and context.
+    async with runtime("--yolo") as ask:
+        assert first == await ask("elevated-marker", first)
+        assert first == await ask("elevated-followup", first)
+    async with runtime("--permission-mode", "default") as ask:
+        assert first == await ask("normal-again", first)
     assert len(requests) == 6
     assert "first-marker" not in str(requests[1])
     assert "first-marker" in str(requests[2]) and "second-marker" not in str(requests[2])
