@@ -106,3 +106,37 @@ async def test_unrecognized_arguments_never_dispatch_a_prompt(mode):
         assert sent["status"] == "working"
         for tool in (await client.list_tools()).tools:
             assert tool.input_schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "public_url", "origin"),
+    [
+        ("127.0.0.1", 80, None, "http://127.0.0.1"),
+        ("::1", 80, None, "http://[::1]"),
+        ("127.0.0.1", 9000, "https://Proxy.Example.org:443/prefix", "https://proxy.example.org"),
+        ("127.0.0.1", 9000, "https://proxy.example.org", "https://Proxy.Example.org:443"),
+    ],
+)
+async def test_default_ports_and_host_case(tmp_path, host, port, public_url, origin):
+    from conftest import worker
+
+    from a2a_mcp.config import Settings
+    from a2a_mcp.server import application
+
+    cfg = Settings(
+        worker(tmp_path), host=host, port=port, public_url=public_url, mcp_token="client"
+    )
+    async with (
+        application(cfg) as app,
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as http,
+    ):
+        headers = {"accept": "application/json, text/event-stream", "origin": origin}
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        assert (await http.post("/mcp", headers=headers, json=req)).status_code == 401
+        headers["authorization"] = "Bearer client"
+        assert (await http.post("/mcp", headers=headers, json=req)).status_code == 200
+        headers["origin"] = "https://proxy.example.org:8443"
+        assert (await http.post("/mcp", headers=headers, json=req)).status_code == 403
+        headers["host"] = "proxy.example.org:8443"
+        assert (await http.post("/mcp", headers=headers, json=req)).status_code == 421

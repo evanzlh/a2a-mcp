@@ -174,4 +174,4 @@ class Settings:
 
     def client_url(self, host: str) -> str:
         # Only select a configured URL. Never put arbitrary Host data into a file capability.
-        return self.ssh_url if host in self.ssh_hosts else self.base_url
+        return self.ssh_url if host.lower() in self.ssh_hosts else self.base_url

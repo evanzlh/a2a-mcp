@@ -35,6 +35,15 @@ TaskResult = Annotated[CallToolResult, Result]
 ToolContext = Context[Any, Request]
 
 
+def _authorities(host: str, port: int | None, scheme: str) -> set[str]:
+    """Browsers and proxies may omit the default port in Host and Origin."""
+    host = f"[{host.lower()}]" if ":" in host else host.lower()
+    default = 443 if scheme == "https" else 80
+    if port is None or port == default:
+        return {host, f"{host}:{default}"}
+    return {f"{host}:{port}"}
+
+
 class Access:
     """Authenticate requests before MCP dispatch, without buffering response streams."""
 
@@ -42,21 +51,25 @@ class Access:
         self.app = app
         self.token = cfg.mcp_token
         base = urlsplit(cfg.base_url)
-        self.hosts = {base.netloc, f"{cfg.host}:{cfg.port}"}
-        self.hosts.update(f"{host}:{cfg.port}" for host in ("localhost", "127.0.0.1", "[::1]"))
+        assert base.hostname is not None
+        public = _authorities(base.hostname, base.port, base.scheme)
+        self.hosts = public.copy()
+        for host in (cfg.host, "localhost", "127.0.0.1", "::1"):
+            self.hosts.update(_authorities(host, cfg.port, "http"))
         self.wildcard = cfg.host in ("0.0.0.0", "::") and not cfg.public_url
-        self.origins = {f"{base.scheme}://{base.netloc}"}
-        self.origins.update(f"http://{host}" for host in self.hosts if base.scheme == "http")
+        self.origins = {f"{base.scheme}://{host}" for host in public}
+        if base.scheme == "http":
+            self.origins.update(f"http://{host}" for host in self.hosts)
         self.hosts.update(cfg.ssh_hosts)
         self.origins.update(f"http://{host}" for host in cfg.ssh_hosts)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             headers = Headers(scope=scope)
-            if not self.wildcard and headers.get("host", "") not in self.hosts:
+            if not self.wildcard and headers.get("host", "").lower() not in self.hosts:
                 await JSONResponse({"error": "Invalid host"}, status_code=421)(scope, receive, send)
                 return
-            if "origin" in headers and headers["origin"] not in self.origins:
+            if "origin" in headers and headers["origin"].lower() not in self.origins:
                 await JSONResponse({"error": "Invalid origin"}, status_code=403)(
                     scope, receive, send
                 )
