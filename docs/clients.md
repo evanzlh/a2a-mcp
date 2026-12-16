@@ -71,6 +71,33 @@ codex mcp add calendar --url http://127.0.0.1:8012/mcp
 a2a-mcp pi --port 8013 --description "复核数值计算"
 ```
 
+## DeepSeek Harness 作为客户端
+
+在 DSH 0.2.3a3 的 headless 配置里，使用 [DSH MCP 客户端插件](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) 连接受信任的服务器。下面的配置已用两台 Linux 设备验证。将以下片段保存为 `review.patch.yml`。
+
+```yaml
+- insert:
+    - id: mcp-review
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: review
+        transport: streamable-http
+        url: !!js process.env.REVIEW_MCP_URL
+        headers:
+          Authorization: !!js process.env.REVIEW_MCP_BEARER
+        failOnStartupError: true
+```
+
+给客户端进程配置模型凭据、`DSH_HOME` 和 `REVIEW_MCP_BEARER`。后者应为完整的 `Bearer <令牌>`，通过环境变量或密钥管理工具注入。以下示例假设[反向隧道](operations.md#ssh-反向隧道)在调用方监听 18011。
+
+```bash
+export REVIEW_MCP_URL=http://127.0.0.1:18011/mcp
+dsh --profile headless --patch "$PWD/review.patch.yml" --json \
+  "用 review 的 send_message 让远端计算 37 × 46，用 get_task 等到完成。只报告远端的答案。"
+```
+
+检查事件中是否出现提交、任务 ID 和查询，并核对答案 1702。客户侧的工具审批策略独立生效。
+
 ## 验证方法
 
 1. **能力发现**。在新会话中问“哪个远端助手能复核乘法？它的服务代号是什么？禁止调用工具或读取文件，不知道就说未知。”检查模型能否说出只写在服务端摘要里的代号。可在另一个端口配置不同能力，同时检查两个服务的选择。
