@@ -11,7 +11,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, Tool, ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -76,11 +76,41 @@ class Access:
         await self.app(scope, receive, send)
 
 
+class _BridgeServer(MCPServer[Any]):
+    """Keep the advertised argument names and the accepted wire format in sync."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.input_schema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        # The SDK otherwise drops extra keys, turning e.g. a legacy task_id
+        # follow-up into an unrelated, potentially side-effecting new task.
+        tool = next((t for t in await self.list_tools() if t.name == name), None)
+        if tool and arguments.keys() - tool.input_schema["properties"].keys():
+            if name == "send_message" and "task_id" in arguments:
+                raise ToolError(
+                    "Use context_id for follow-ups. task_id is for get_task or cancel_task."
+                )
+            raise ToolError("Unknown tool argument. Check the current tool schema.")
+        # The SDK pre-parses JSON strings on optional fields. A literal "null"
+        # must never silently erase a conversation ID or a deduplication key.
+        for key in ("context_id", "request_id"):
+            value = arguments.get(key)
+            if isinstance(value, str) and value.strip() == "null":
+                raise ToolError(f"Invalid {key}. Omit the field if not needed.")
+        return await super().call_tool(name, arguments, context)
+
+
 def make_server(bridge: Bridge) -> MCPServer[Any]:
     profile = AgentProfile.from_settings(bridge.cfg)
     summary = profile.summary
     markdown = bridge.cfg.instructions or profile.markdown()
-    server: MCPServer[Any] = MCPServer(
+    server = _BridgeServer(
         name=profile.name,
         version=__version__,
         instructions=f"{summary}\nDelegate with send_message. Use get_agent_card for details.",

@@ -32,11 +32,16 @@ class Limits:
         self._requests: dict[str, Entry] = {}
         self._pending: set[asyncio.Task[Result]] = set()
 
-    def _finish(self, task: asyncio.Task[Result]) -> None:
+    def _finish(self, key: str | None, task: asyncio.Task[Result]) -> None:
         self._pending.discard(task)
         # Observe exceptions even if the originating HTTP request disconnected.
-        if not task.cancelled():
-            task.exception()
+        error = None if task.cancelled() else task.exception()
+        # A rejected submission has no worker or task ID. Do not replay a
+        # transient error after the context frees up or an upload finishes.
+        if key and isinstance(error, BridgeError):
+            record = self._requests.get(key)
+            if record and record.operation is task:
+                del self._requests[key]
 
     def retain(self, key: str | None, expires: float) -> None:
         if key and key in self._requests:
@@ -71,7 +76,7 @@ class Limits:
         self._recent.append(now)
         task = asyncio.create_task(operation())
         self._pending.add(task)
-        task.add_done_callback(self._finish)
+        task.add_done_callback(lambda done: self._finish(key, done))
         if key:
             self._requests[key] = Entry(digest, task, now + self.cfg.request_ttl)
         # An HTTP disconnect must not cause a second submission on retry.

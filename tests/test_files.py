@@ -328,3 +328,22 @@ async def test_remote_port_file_urls(mode, tmp_path):
             assert remote_file["ref"].startswith(remote + "/files/")
             assert remote_file["ref"].replace(remote, base) == local_file["ref"]
             assert (await http.get(local_file["ref"], headers=forwarded)).content == b"elpmas"
+
+
+async def test_retry_same_submission_after_input_becomes_available(tmp_path):
+    async with (
+        gateway(trace=tmp_path, file_mode="http", file_dir=tmp_path) as base,
+        Client(base + "/mcp") as client,
+        httpx.AsyncClient(trust_env=False) as http,
+    ):
+        upload = await call(client, "prepare_upload", filename="data.txt")
+        args = dict(message="file", files=[upload["file"]], accept_files=True, request_id="retry")
+        rejected = await client.call_tool("send_message", args)
+        assert rejected.is_error and "not uploaded" in rejected.content[0].text
+        assert (await http.put(upload["upload_url"], content=b"data")).status_code == 201
+        first, second = await asyncio.gather(
+            *(call(client, "send_message", **args) for _ in range(2))
+        )
+        assert first == second
+        result = await call(client, "get_task", task_id=first["task_id"], wait_seconds=5)
+        assert result["status"] == "completed" and len(prompts(tmp_path)) == 1

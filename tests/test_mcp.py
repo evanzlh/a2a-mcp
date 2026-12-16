@@ -91,3 +91,18 @@ async def test_deadline_and_rate():
         assert denied.is_error and "rate limit" in denied.content[0].text
         task = await call(c, "get_task", task_id=res["task_id"], wait_seconds=2)
         assert task["status"] == "canceled"
+
+
+@pytest.mark.parametrize("mode", ["off", "http"])
+async def test_unrecognized_arguments_never_dispatch_a_prompt(mode):
+    async with gateway(file_mode=mode, rate_limit=1) as base, Client(base + "/mcp") as client:
+        extras = [{"task_id": "legacy-id"}, {"contextId": "misspelled"}, {"context_id": "null"}]
+        if mode == "off":
+            extras.extend([{"files": []}, {"accept_files": True}])
+        for extra in extras:
+            result = await client.call_tool("send_message", {"message": "do not run", **extra})
+            assert result.is_error, extra
+        sent = await call(client, "send_message", message="run this one")
+        assert sent["status"] == "working"
+        for tool in (await client.list_tools()).tools:
+            assert tool.input_schema["additionalProperties"] is False
