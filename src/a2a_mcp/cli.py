@@ -5,8 +5,8 @@ import asyncio
 import logging
 import os
 import re
-import shutil
 import signal
+import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -14,12 +14,10 @@ from pathlib import Path
 from typing import get_args
 
 import uvicorn
-from a2a.utils.errors import A2AError
-from httpx import HTTPError
 
 from . import __version__
-from .config import Settings
-from .local import DRIVERS, AcpAgent, LocalAgent, PermissionMode
+from .config import Settings, default_state_dir
+from .local import PRESETS, AcpAgent, PermissionMode
 from .server import application
 from .tunnel import TunnelError, supervise
 
@@ -47,63 +45,48 @@ def read_instructions(value: str) -> str:
     return text
 
 
-def positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("Expected a positive integer")
-    return number
-
-
 def parse_args(argv: list[str] | None = None) -> Settings:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
-        description="Expose one local agent or an existing A2A server at /mcp.",
-        usage="%(prog)s (AGENT | --acp COMMAND | --url URL) [options] [-- AGENT_OPTIONS...]",
+        description="Serve one ACP stdio agent over Streamable HTTP MCP at /mcp.",
+        usage="%(prog)s (AGENT | --acp COMMAND) [options] [-- AGENT_OPTIONS...]",
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   a2a-mcp codex --port 8011 --cwd ./project
   a2a-mcp codex --port 8011 --ssh-reverse user@server --ssh-remote-port 18011
   a2a-mcp codex --description "Review code" --instructions ./AGENT.md
-  a2a-mcp claude --port 8010 -- --model sonnet
-  a2a-mcp dsh --port 8013 --model deepseek-v4-flash
-  a2a-mcp codebuddy --port 8014
-  a2a-mcp --acp codex-acp --port 8011
+  a2a-mcp claude --acp-mode default
+  a2a-mcp dsh --port 8013
   a2a-mcp --acp agy --port 8012 -- acp
-  a2a-mcp --acp dsh --port 8013 -- --profile acp
-  a2a-mcp --url http://127.0.0.1:9011 --port 8011
 
-YOLO is available for codex, claude, antigravity, omp, dsh and codebuddy.
-CodeBuddy requires CODEBUDDY_IS_SANDBOX=1 in an isolated environment.
-With --acp, YOLO selects allow_once for permission requests only.
-Use --acp-mode to set the harness session mode explicitly.
-
-Pass native CLI options after --. For dsh use the SDK options above.
-Use MCP_AUTH_TOKEN for inbound access and A2A_AUTH_TOKEN for an external
-upstream only.""",
+Pass extra ACP executable arguments after --. Set MCP_AUTH_TOKEN for inbound access.
+Presets select a command only. Install the corresponding ACP executable first.
+"""
+        + "\n".join(
+            f"  {key:14} {item.executable} {' '.join(item.args)}" for key, item in PRESETS.items()
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("agent", nargs="?", choices=tuple(DRIVERS), help="Managed local agent")
-    source.add_argument("--url", help="Existing A2A base URL or full Agent Card JSON URL")
+    source.add_argument("agent", nargs="?", choices=tuple(PRESETS), help="ACP command preset")
     source.add_argument(
         "--acp",
         metavar="COMMAND",
-        help="Experimental ACP stdio executable. Pass its arguments after --.",
+        help="Custom ACP stdio executable. Pass its arguments after --.",
     )
-    local = parser.add_argument_group("managed local agent")
+    local = parser.add_argument_group("ACP agent")
     local.add_argument("--acp-mode", help="Require this ACP session mode before any prompt")
     local.add_argument(
         "--cwd", type=Path, help="Agent working directory (default: current directory)"
     )
-    local.add_argument("--executable", help="Agent executable path or command name")
     local.add_argument("--name", help="Agent Card name (default: product and directory)")
     permissions = local.add_mutually_exclusive_group()
     permissions.add_argument(
         "--permission-mode",
         choices=get_args(PermissionMode),
-        help="Keep the agent's own settings (default) or skip tool approvals for all "
-        "callers (yolo). Codex and DSH also disable their sandbox. Use only in isolation.",
+        help="Reject ACP approval requests (default) or grant allow_once to all callers "
+        "(yolo). Does not change the agent sandbox.",
     )
     permissions.add_argument(
         "--yolo",
@@ -112,19 +95,12 @@ upstream only.""",
         const="yolo",
         help="Alias for --permission-mode yolo",
     )
-    sdk = parser.add_argument_group("DeepSeek Harness SDK (dsh only, requires a2a-mcp[dsh])")
-    sdk_arguments = (
-        sdk.add_argument("--model", help="Harness model ID"),
-        sdk.add_argument("--provider", help="Harness model provider"),
-        sdk.add_argument("--profile", help="Harness profile (default: sdk)"),
-        sdk.add_argument("--dsh-home", help="Override the Harness state directory"),
-        sdk.add_argument("--reasoning-effort", help="Model reasoning effort"),
-        sdk.add_argument("--max-tokens", type=positive_int, help="Maximum output tokens"),
-        sdk.add_argument(
-            "--startup-timeout", type=positive_int, help="Runtime startup timeout in seconds"
-        ),
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=default_state_dir(),
+        help="Private session and default file storage root",
     )
-    parser.add_argument("--rpc-url", help="Override the A2A JSON-RPC endpoint")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--public-url", help="Public HTTP(S) base URL, without /mcp")
@@ -151,7 +127,7 @@ upstream only.""",
     parser.add_argument("--max-concurrent", type=int, default=8)
     parser.add_argument("--rate-limit", type=int, default=60, help="New submissions per minute")
     parser.add_argument(
-        "--request-timeout", type=float, default=30, help="Upstream request timeout in seconds"
+        "--request-timeout", type=float, default=30, help="ACP initialization timeout in seconds"
     )
     parser.add_argument(
         "--task-timeout",
@@ -160,10 +136,10 @@ upstream only.""",
         help="Attempt cancellation after this many seconds",
     )
     parser.add_argument(
-        "--poll-interval", type=float, default=1, help="Fallback interval in seconds"
-    )
-    parser.add_argument(
-        "--request-ttl", type=int, default=3600, help="Seconds to replay a request_id"
+        "--request-ttl",
+        type=int,
+        default=3600,
+        help="Retention in seconds for results, retries and idle sessions",
     )
     files = parser.add_argument_group("optional file exchange")
     mode = files.add_mutually_exclusive_group()
@@ -181,77 +157,21 @@ upstream only.""",
     files.add_argument("--file-ttl", type=int, default=86400, help="File lifetime in seconds")
     files.add_argument("--max-file-size", type=byte_count, default="100MB")
     files.add_argument("--storage-limit", type=byte_count, default="1GB")
-    files.add_argument(
-        "--native-files", action="store_true", help="Send HTTP inputs as A2A URL Parts"
-    )
     values = sys.argv[1:] if argv is None else argv
     separator = values.index("--") if "--" in values else len(values)
     args = vars(parser.parse_args(values[:separator]))
-    kind = args.pop("agent")
-    acp = args.pop("acp")
-    acp_mode = args.pop("acp_mode")
-    if acp_mode is not None and (acp is None or not acp_mode.strip()):
-        parser.error("--acp-mode requires --acp and a non-empty mode ID")
-    cwd = args.pop("cwd")
-    executable = args.pop("executable")
-    name = args.pop("name")
-    permission_mode = args.pop("permission_mode")
-    if not kind and acp is None and permission_mode is not None:
-        parser.error("--permission-mode and --yolo require a local agent")
-    sdk_options = {}
-    for option in sdk_arguments:
-        value = args.pop(option.dest)
-        if value is not None:
-            if kind != "dsh":
-                parser.error(
-                    f"{option.option_strings[0]} requires dsh. Pass native CLI options after --."
-                )
-            sdk_options[option.dest] = value
     try:
-        agent: LocalAgent | AcpAgent | None = None
-        if kind or acp is not None:
-            if args["rpc_url"]:
-                parser.error("--rpc-url requires --url")
-            if args["native_files"]:
-                parser.error(
-                    "--native-files requires --url. Local agents receive file instructions in text."
-                )
-            if acp is not None:
-                if executable is not None:
-                    parser.error("Use --acp COMMAND without --executable")
-                directory = (cwd or Path.cwd()).expanduser().resolve()
-                if not directory.is_dir():
-                    parser.error(f"--cwd is not a directory: {directory}")
-                path = shutil.which(os.path.expanduser(acp))
-                if not path:
-                    parser.error(f"ACP executable not found: {acp}")
-                agent = AcpAgent(
-                    directory,
-                    (os.path.abspath(path), *values[separator + 1 :]),
-                    name or f"{Path(path).name} ({directory.name})",
-                    permission_mode or "default",
-                    acp_mode,
-                )
-            else:
-                agent = LocalAgent.from_args(
-                    parser,
-                    kind,
-                    cwd,
-                    executable,
-                    name,
-                    values[separator + 1 :],
-                    sdk_options,
-                    permission_mode=permission_mode or "default",
-                )
-            args["url"] = agent.url
-        elif any(value is not None for value in (cwd, executable, name)) or separator < len(values):
-            parser.error("--cwd, --executable, --name and native arguments require a local agent")
-        return Settings(
-            **args,
-            agent=agent,
-            mcp_token=os.getenv("MCP_AUTH_TOKEN"),
-            a2a_token=None if agent else os.getenv("A2A_AUTH_TOKEN"),
+        agent = AcpAgent.resolve(
+            args.pop("agent"),
+            args.pop("acp"),
+            values[separator + 1 :],
+            args.pop("cwd"),
+            args.pop("name"),
+            args.pop("permission_mode") or "default",
+            args.pop("acp_mode"),
+            args["state_dir"],
         )
+        return Settings(agent=agent, mcp_token=os.getenv("MCP_AUTH_TOKEN"), **args)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -281,7 +201,7 @@ class _ManagedServer(uvicorn.Server):
     @contextmanager
     def capture_signals(self) -> Iterator[None]:
         # Uvicorn normally re-raises SIGTERM before the outer application context
-        # can close a managed adapter. Restore handlers without re-raising here.
+        # can close ACP workers. Restore handlers without re-raising here.
         with ExitStack() as stack:
             signals = [signal.SIGINT, signal.SIGTERM]
             if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
@@ -293,16 +213,14 @@ class _ManagedServer(uvicorn.Server):
 
 
 async def run(cfg: Settings) -> None:
-    if cfg.agent and cfg.agent.permission_mode == "yolo":
+    if cfg.agent.permission_mode == "yolo":
         logging.warning(
-            "YOLO enabled for %s. All MCP callers can run tools without approval under "
-            "the server account.%s",
-            cfg.agent.kind,
-            " The agent sandbox is disabled." if cfg.agent.kind in {"codex", "dsh"} else "",
+            "YOLO enabled for %s. ACP allow_once is granted to all MCP callers. "
+            "The agent's own sandbox settings still apply.",
+            cfg.agent.name,
         )
     async with application(cfg) as app:
-        server_type = _ManagedServer if cfg.agent or cfg.ssh_reverse else uvicorn.Server
-        server = server_type(
+        server = _ManagedServer(
             uvicorn.Config(
                 app,
                 host=cfg.host,
@@ -310,16 +228,15 @@ async def run(cfg: Settings) -> None:
                 access_log=False,
                 ws="none",
                 proxy_headers=False,
-                timeout_graceful_shutdown=2 if cfg.agent else 10,
+                timeout_graceful_shutdown=2,
             )
         )
-        if cfg.agent:
-            print(f"Local agent: {cfg.agent.name} in {cfg.agent.cwd}", file=sys.stderr)
-        if cfg.ssh_reverse and isinstance(server, _ManagedServer):
+        print(f"Local agent: {cfg.agent.name} in {cfg.agent.cwd}", file=sys.stderr)
+        if cfg.ssh_reverse:
             server.tunnel = cfg
         print(f"MCP endpoint: {cfg.base_url}/mcp", file=sys.stderr, flush=True)
         await server.serve()
-        if isinstance(server, _ManagedServer) and server.tunnel_error:
+        if server.tunnel_error:
             raise SystemExit(f"SSH tunnel failed: {server.tunnel_error}")
         if not server.started:
             raise SystemExit(1)
@@ -332,10 +249,5 @@ def main() -> None:
         asyncio.run(run(cfg))
     except KeyboardInterrupt:
         return
-    except (OSError, ValueError, TimeoutError, A2AError, HTTPError) as exc:
-        if cfg.agent:
-            raise SystemExit(f"Could not start local {cfg.agent.kind}: {exc}") from None
-        raise SystemExit(
-            f"Startup failed ({type(exc).__name__}). Check the A2A URL, Agent Card, "
-            "JSON-RPC support and credentials."
-        ) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise SystemExit(f"Startup failed: {exc}") from None

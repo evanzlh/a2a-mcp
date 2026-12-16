@@ -1,4 +1,4 @@
-"""One Streamable HTTP MCP endpoint for one upstream Agent Card."""
+"""One Streamable HTTP MCP endpoint for one ACP worker command."""
 
 import json
 import secrets
@@ -26,8 +26,6 @@ from .config import Settings
 from .files.exchange import FileRef
 from .files.routes import FileRoutes
 from .limits import BridgeError, Result
-from .local import AcpAgent
-from .upstream import connect
 
 Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$")]
 Wait = Annotated[
@@ -78,26 +76,8 @@ class Access:
         await self.app(scope, receive, send)
 
 
-def _has_repeated_reply(result: Result) -> bool:
-    """Local CLI adapters can mirror the final message in one text artifact."""
-    artifacts = result.get("artifacts")
-    if not result.get("message") or not artifacts or len(artifacts) != 1:
-        return False
-    artifact = artifacts[0]
-    if artifact.get("name", "response") != "response" or artifact.keys() - {
-        "name",
-        "parts",
-        "artifactId",
-    }:
-        return False
-    parts = artifact.get("parts", [])
-    return all(part.keys() == {"text"} for part in parts) and (
-        "".join(part["text"] for part in parts) == result["message"]
-    )
-
-
 def make_server(bridge: Bridge) -> MCPServer[Any]:
-    profile = AgentProfile.from_card(bridge.upstream.card, bridge.cfg)
+    profile = AgentProfile.from_settings(bridge.cfg)
     summary = profile.summary
     markdown = bridge.cfg.instructions or profile.markdown()
     server: MCPServer[Any] = MCPServer(
@@ -117,12 +97,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             raise ToolError(str(exc)) from None
         if bridge.transfers:
             result = bridge.transfers.client_result(result, client_url(ctx))
-        # Text-only clients need one copy of the answer. Keep the full structured
-        # result (including the artifact ID) for programmatic consumers.
-        visible = result
-        if bridge.cfg.agent and _has_repeated_reply(result):
-            visible = {k: v for k, v in result.items() if k != "artifacts"}
-        text = json.dumps(visible, ensure_ascii=False, separators=(",", ":"))
+        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         return CallToolResult(content=[TextContent(text=text)], structured_content=result)
 
     # Clients can preload just this zero-argument tool as a compact capability index.
@@ -140,17 +115,11 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             structured_content=profile.model_dump(exclude_none=True),
         )
 
-    acp = isinstance(bridge.cfg.agent, AcpAgent)
-    follow_up = (
-        "Use context_id for follow-ups while the session is live. Always omit task_id."
-        if acp
-        else "Use context_id for follow-ups, task_id to answer input_required."
-    )
     send_description = (
         f"{summary}\nDelegate a task. See get_agent_card for details. "
-        f"Omit context_id and task_id to start. {follow_up} "
+        f"Omit context_id to start. Use the returned context_id for follow-ups. "
         "Use a unique request_id per submission and reuse it only on retry. "
-        "For submitted or working, call get_task with wait_seconds=30."
+        "While working, call get_task with wait_seconds=30."
     )
     if bridge.transfers:
         store = bridge.transfers.store
@@ -181,13 +150,12 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             ctx: ToolContext,
             message: Annotated[str, Field(min_length=1)],
             context_id: Identifier | None = None,
-            task_id: Identifier | None = None,
             request_id: Identifier | None = None,
             files: Annotated[list[FileRef], Field(max_length=64)] | None = None,
             accept_files: bool = False,
         ) -> TaskResult:
             return await task_reply(
-                ctx, bridge.send(message, context_id, task_id, request_id, files, accept_files)
+                ctx, bridge.send(message, context_id, request_id, files, accept_files)
             )
     else:
 
@@ -196,21 +164,16 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             ctx: ToolContext,
             message: Annotated[str, Field(min_length=1)],
             context_id: Identifier | None = None,
-            task_id: Identifier | None = None,
             request_id: Identifier | None = None,
         ) -> TaskResult:
-            return await task_reply(ctx, bridge.send(message, context_id, task_id, request_id))
+            return await task_reply(ctx, bridge.send(message, context_id, request_id))
 
     @server.tool(
         description=(
-            "Get task status and results. Wait until completion, failure, cancellation or required "
-            "input. A wait timeout does not cancel the task. Repeat if submitted or working."
-            + (
-                " While working, message may summarize recent tool activity. "
-                "permission_denied=true means at least one tool request was denied."
-                if acp
-                else ""
-            )
+            "Get task status and results. Wait for completion, failure or cancellation. "
+            "A wait timeout does not cancel the task. Repeat while working. "
+            "message may summarize recent tool activity. "
+            "permission_denied=true means at least one tool request was denied."
         ),
         annotations=ToolAnnotations(read_only_hint=True),
     )
@@ -239,9 +202,8 @@ def make_app(bridge: Bridge) -> Starlette:
 
 @asynccontextmanager
 async def application(cfg: Settings) -> AsyncIterator[Starlette]:
-    async with connect(cfg) as upstream:
-        bridge = Bridge(upstream)
-        try:
-            yield make_app(bridge)
-        finally:
-            await bridge.close()
+    bridge = Bridge(cfg)
+    try:
+        yield make_app(bridge)
+    finally:
+        await bridge.close()

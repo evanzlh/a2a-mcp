@@ -1,12 +1,10 @@
 import asyncio
 import json
 import re
-from pathlib import Path
 
 import httpx
 import pytest
-from a2a.types.a2a_pb2 import Part
-from conftest import Agent, call, gateway
+from conftest import call, gateway, worker
 from mcp import Client
 
 from a2a_mcp.config import Settings
@@ -14,36 +12,18 @@ from a2a_mcp.files.store import FileStore
 from a2a_mcp.limits import BridgeError
 
 
-class FileAgent(Agent):
-    async def invoke(self, user_input, context_id=None, **kwargs):
-        self.calls.append(user_input)
-        if user_input == "no files":
-            return "plain reply"
-        if user_input.startswith("native"):
-            part = kwargs["context"].message.parts[1]
-            assert part.filename == "sales.csv" and part.url.startswith("https://")
-            return [Part(text="OK"), Part(raw=b"native bytes", filename="data.bin")]
-        ref = json.loads(re.search(r"^Input: (.*)$", user_input, re.M)[1])["ref"]
-        async with httpx.AsyncClient(trust_env=False) as http:
-            if ref.startswith("http"):
-                data = (await http.get(ref)).raise_for_status().content
-                self.endpoint = re.search(r"^Upload endpoint: (.*)$", user_input, re.M)[1]
-                for name in ("report.txt", "b.csv"):
-                    r = await http.post(self.endpoint, files={"file": (name, data[::-1])})
-                    r.raise_for_status()
-            else:
-                data = await asyncio.to_thread(Path(ref).read_bytes)
-                out = Path(re.search(r"^Write .*directory: (.*)$", user_input, re.M)[1])
-                (out / "report.txt").write_bytes(data[::-1])
-                (out / "b.csv").write_bytes(data[::-1])
-                (out / "bad").symlink_to(Path(ref))
-        return "ready"
+def prompts(cwd):
+    return [json.loads(line) for line in (cwd / "calls.log").read_text().splitlines()]
+
+
+def upload_endpoint(cwd):
+    return re.search(r"^Upload endpoint: (.*)$", prompts(cwd)[0], re.M)[1]
 
 
 @pytest.mark.parametrize("mode", ["off", "http", "shared"])
 async def test_file_discovery_and_submission_guidance(tmp_path, mode):
     async with (
-        gateway(Agent(), file_mode=mode, file_dir=tmp_path, instructions="Private guide") as url,
+        gateway(file_mode=mode, file_dir=tmp_path, instructions="Private guide") as url,
         Client(url + "/mcp") as client,
     ):
         tools = {t.name: t for t in (await client.list_tools()).tools}
@@ -68,9 +48,8 @@ async def test_file_discovery_and_submission_guidance(tmp_path, mode):
 
 @pytest.mark.parametrize("mode", ["http", "shared"])
 async def test_roundtrip(tmp_path, mode):
-    agent = FileAgent()
     async with (
-        gateway(agent, file_mode=mode, file_dir=tmp_path) as url,
+        gateway(trace=tmp_path, file_mode=mode, file_dir=tmp_path) as url,
         httpx.AsyncClient(trust_env=False) as h,
         Client(url + "/mcp") as c,
     ):
@@ -108,42 +87,20 @@ async def test_roundtrip(tmp_path, mode):
             assert "file_warnings" in answer
         else:
             assert (
-                await h.post(agent.endpoint, files={"file": ("late.txt", b"bad")})
+                await h.post(upload_endpoint(tmp_path), files={"file": ("late.txt", b"bad")})
             ).status_code == 404
         repeated = await call(c, "get_task", task_id=res["task_id"])
         assert repeated == answer
-        plain = await call(c, "send_message", message="no files")
+        plain = await call(c, "send_message", message="no files", context_id=res["context_id"])
         text = await call(c, "get_task", task_id=plain["task_id"], wait_seconds=2)
         assert "instructions" not in text
-        assert agent.calls[0].startswith("process")
-        assert agent.calls[1:] == ["no files"]
-
-
-async def test_native(tmp_path):
-    async with (
-        gateway(FileAgent(), file_mode="http", file_dir=tmp_path, native_files=True) as url,
-        httpx.AsyncClient(trust_env=False) as h,
-        Client(url + "/mcp") as c,
-    ):
-        res = await call(
-            c,
-            "send_message",
-            message="native",
-            accept_files=True,
-            files=[{"name": "sales.csv", "ref": "https://example.com/sales.csv"}],
-        )
-        answer = await call(c, "get_task", task_id=res["task_id"], wait_seconds=3)
-        assert answer["status"] == "completed", answer
-        assert "HTTP GET" in answer["instructions"]
-        assert "raw" not in answer["artifacts"][0]["parts"][1]
-        assert (await h.get(answer["files"][0]["ref"])).content == b"native bytes"
+        assert prompts(tmp_path)[0].startswith("process")
+        assert text["message"] == "2 unspecified no files"
 
 
 async def test_invalid_files(tmp_path):
     async with (
-        gateway(
-            Agent(), file_mode="http", file_dir=tmp_path, max_file_size=8, storage_limit=10
-        ) as url,
+        gateway(file_mode="http", file_dir=tmp_path, max_file_size=8, storage_limit=10) as url,
         httpx.AsyncClient(trust_env=False) as h,
         Client(url + "/mcp") as c,
     ):
@@ -169,7 +126,7 @@ async def test_invalid_files(tmp_path):
 
 
 async def test_storage_recovery(tmp_path):
-    cfg = Settings("http://localhost:1", file_mode="http", file_dir=tmp_path)
+    cfg = Settings(worker(tmp_path), file_mode="http", file_dir=tmp_path)
     store = FileStore(cfg)
     ex = store.new_exchange(True)
     ex.task = "test-task"
@@ -195,8 +152,8 @@ async def test_storage_recovery(tmp_path):
 async def test_file_ref_forwarding_between_independent_servers(tmp_path):
     """No caller download/re-upload, and no common disk between providers."""
     async with (
-        gateway(Agent(), file_mode="http", file_dir=tmp_path / "one") as first,
-        gateway(FileAgent(), file_mode="http", file_dir=tmp_path / "two") as second,
+        gateway(file_mode="http", file_dir=tmp_path / "one") as first,
+        gateway(file_mode="http", file_dir=tmp_path / "two") as second,
         Client(first + "/mcp") as publisher,
         Client(second + "/mcp") as consumer,
         httpx.AsyncClient(trust_env=False) as http,
@@ -213,22 +170,16 @@ async def test_file_ref_forwarding_between_independent_servers(tmp_path):
 
 
 async def test_unpolled_task_closes_upload(tmp_path):
-    class Provider(Agent):
-        async def invoke(self, user_input, context_id=None, **kwargs):
-            self.endpoint = re.search(r"^Upload endpoint: (.*)$", user_input, re.M)[1]
-            self.started.set()
-            return "done"
-
-    agent = Provider()
     async with (
-        gateway(agent, file_mode="http", file_dir=tmp_path) as base,
+        gateway(trace=tmp_path, file_mode="http", file_dir=tmp_path) as base,
         Client(base + "/mcp") as client,
         httpx.AsyncClient(trust_env=False) as http,
     ):
         sent = await call(client, "send_message", message="no files", accept_files=True)
-        await asyncio.wait_for(agent.started.wait(), 2)
         async with asyncio.timeout(3):
-            while (await http.post(agent.endpoint)).status_code != 404:  # noqa: ASYNC110 - remote state
+            while not (tmp_path / "calls.log").exists():  # noqa: ASYNC110
+                await asyncio.sleep(0.025)
+            while (await http.post(upload_endpoint(tmp_path))).status_code != 404:  # noqa: ASYNC110 - remote state
                 await asyncio.sleep(0.1)
         task = await call(client, "get_task", task_id=sent["task_id"])
         assert task["status"] == "completed" and "file_warnings" in task
@@ -237,7 +188,7 @@ async def test_unpolled_task_closes_upload(tmp_path):
 
 async def test_inbox(tmp_path):
     async with (
-        gateway(FileAgent(), file_mode="shared", file_dir=tmp_path) as url,
+        gateway(file_mode="shared", file_dir=tmp_path) as url,
         Client(url + "/mcp") as c,
     ):
         file = tmp_path / "inbox" / "data.txt"
@@ -263,7 +214,7 @@ async def test_inbox(tmp_path):
 
 async def test_staged_inputs_count_toward_quota(tmp_path):
     store = FileStore(
-        Settings("http://localhost:9", file_dir=tmp_path, file_mode="shared", storage_limit=5)
+        Settings(worker(tmp_path), file_dir=tmp_path, file_mode="shared", storage_limit=5)
     )
     ex = store.new_exchange(False)
 
@@ -283,12 +234,11 @@ async def test_staged_inputs_count_toward_quota(tmp_path):
 @pytest.mark.parametrize("mode", ["http", "shared"])
 async def test_remote_port_file_urls(mode, tmp_path):
     """Simulate the Host passed through by SSH, exercising both ports in one task."""
-    agent = FileAgent()
     remote = "http://127.0.0.1:18011"
     forwarded = {"host": "127.0.0.1:18011", "origin": remote}
     async with (
         gateway(
-            agent,
+            trace=tmp_path,
             file_mode=mode,
             file_dir=tmp_path,
             ssh_reverse="host",
@@ -353,12 +303,12 @@ async def test_remote_port_file_urls(mode, tmp_path):
             tool({}, "get_task", **args), tool(forwarded, "get_task", **args)
         )
         assert here["status"] == there["status"] == "completed", there
-        assert len(agent.calls) == 1
+        assert len(prompts(tmp_path)) == 1
         if mode == "http":
-            assert base + "/files/" in agent.calls[0] and agent.endpoint.startswith(
-                base + "/files/"
-            )
-        assert remote not in agent.calls[0]
+            assert base + "/files/" in prompts(tmp_path)[0] and upload_endpoint(
+                tmp_path
+            ).startswith(base + "/files/")
+        assert remote not in prompts(tmp_path)[0]
         assert len(here["files"]) == len(there["files"]) == 2
         for local_file, remote_file in zip(here["files"], there["files"], strict=True):
             assert remote_file["ref"].startswith(remote + "/files/")

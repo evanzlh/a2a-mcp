@@ -73,7 +73,13 @@ def prompt(text):
         text = "x" * (2 * 1024 * 1024)
     if text == "permission":
         text = permission()
-    if text.startswith("file"):
+    if "<file_exchange>" in text:
+        names = ["out.txt"] if text.startswith("file") else ["report.txt", "b.csv"]
+        with open("calls.log", "a", encoding="utf-8") as log:
+            print(json.dumps(text), file=log)
+        if text.startswith("no files"):
+            update("agent_message_chunk", content={"type": "text", "text": "done"})
+            return
         prefix = "Write intended output files directly into this directory: "
         raw = next(
             line.removeprefix("Input: ") for line in text.splitlines() if line.startswith("Input: ")
@@ -89,16 +95,22 @@ def prompt(text):
             )
             with httpx.Client(trust_env=False) as client:
                 data = client.get(ref).raise_for_status().content
-                assert (
-                    client.post(endpoint, files={"file": ("out.txt", data[::-1])}).status_code
-                    == 201
-                )
+                for name in names:
+                    assert (
+                        client.post(endpoint, files={"file": (name, data[::-1])}).status_code == 201
+                    )
         else:
             output = next(
                 line.removeprefix(prefix) for line in text.splitlines() if line.startswith(prefix)
             )
             data = Path(ref).read_bytes()
-            (Path(output) / "out.txt").write_bytes(data[::-1])
+            for name in names:
+                (Path(output) / name).write_bytes(data[::-1])
+            if len(names) > 1:
+                (Path(output) / "bad").symlink_to(Path(ref))
+        if len(names) > 1:
+            update("agent_message_chunk", content={"type": "text", "text": "ready"})
+            return
         text = "published"
     update("tool_call_update", toolCallId="op", status="completed", rawOutput=PRIVATE)
     for chunk in [f"{turn} {mode} ", text]:

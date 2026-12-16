@@ -1,11 +1,17 @@
 import asyncio
 import socket
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import uvicorn
-from a2a_adapter import BaseA2AAdapter, InputRequired, to_a2a
-from a2a_adapter.base_adapter import AdapterMetadata
+
+from a2a_mcp.bridge import Bridge
+from a2a_mcp.config import Settings
+from a2a_mcp.local import AcpAgent
+from a2a_mcp.server import application
 
 
 @asynccontextmanager
@@ -34,67 +40,40 @@ async def serve(app, sock=None):
             await worker
 
 
-class Agent(BaseA2AAdapter):
-    def __init__(self, streaming=False):
-        self.streaming = streaming
-        self.calls = []
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-
-    def get_metadata(self):
-        return AdapterMetadata(
-            name="Bridge Test",
-            description="Answer test questions",
-            skills=[
-                dict(
-                    id="private-details",
-                    name="Details",
-                    tags=["test"],
-                    description="Details available only on the card.",
-                )
-            ],
-            streaming=self.streaming,
-        )
-
-    def supports_streaming(self):
-        return self.streaming
-
-    async def invoke(self, user_input, context_id=None, **kwargs):
-        self.calls.append(user_input)
-        self.started.set()
-        if user_input.startswith("hold"):
-            await self.release.wait()
-        if user_input == "ask":
-            return InputRequired("Which city?")
-        return "Got " + user_input
-
-    async def stream(self, user_input, context_id=None, **kwargs):
-        yield await self.invoke(user_input, context_id, **kwargs)
-
-
-def upstream_app(agent, **kwargs):
-    # Deliberately advertise an internal-only host as happens with port forwarding.
-    return to_a2a(agent, url="http://internal.invalid:7777/", **kwargs)
+def worker(cwd):
+    argv = (
+        sys.executable,
+        str(Path(__file__).with_name("acp_worker.py")),
+        "--literal",
+        "one argument",
+    )
+    return AcpAgent(cwd, argv, "Bridge Test")
 
 
 @asynccontextmanager
-async def gateway(agent, **kwargs):
-    from a2a_mcp.config import Settings
-    from a2a_mcp.server import application
+async def backend(cfg):
+    bridge = Bridge(cfg)
+    try:
+        yield bridge
+    finally:
+        await bridge.close()
 
-    async with serve(upstream_app(agent, auth_token="upstream-secret")) as url:
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-            cfg = Settings(
-                url, port=port, a2a_token="upstream-secret", poll_interval=0.03, **kwargs
-            )
-            async with application(cfg) as app, serve(app, listener) as base:
-                yield base
+
+@asynccontextmanager
+async def gateway(*, trace=None, **kwargs):
+    with TemporaryDirectory() as directory, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        kwargs.setdefault("description", "Answer test questions")
+        cfg = Settings(worker(trace or Path(directory)), port=listener.getsockname()[1], **kwargs)
+        async with application(cfg) as app, serve(app, listener) as base:
+            yield base
 
 
 @pytest.fixture(autouse=True)
-def loopback_only(monkeypatch):
+def loopback_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("TEST_ACP_VARIANT", raising=False)
     # MCP's HTTP client otherwise inherits proxy routing even on some loopback setups.
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         monkeypatch.delenv(key, raising=False)

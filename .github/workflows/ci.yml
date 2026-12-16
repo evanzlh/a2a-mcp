@@ -35,5 +35,6 @@ jobs:
           uv build
           uv venv "$RUNNER_TEMP/runtime" --python ${{ matrix.python }}
           uv pip install --python "$RUNNER_TEMP/runtime" dist/*.whl
+          "$RUNNER_TEMP/runtime/bin/python" -c 'from importlib.util import find_spec; assert not any(find_spec(m) for m in ("a2a", "a2a_adapter"))'
           BRIDGE_UNDER_TEST="$RUNNER_TEMP/runtime/bin/a2a-mcp" uv run --locked pytest -q tests/test_local.py -k managed_cli
           uv run --locked python examples/smoke.py --executable "$RUNNER_TEMP/runtime/bin/a2a-mcp"

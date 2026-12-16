@@ -1,6 +1,8 @@
 """Runtime configuration shared by the CLI and embedded server."""
 
+import hashlib
 import ipaddress
+import json
 import math
 import os
 import re
@@ -9,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .local import AcpAgent, LocalAgent
+from .local import AcpAgent
 
 
 def check_url(url: str, *, query: bool = False) -> None:
@@ -37,41 +39,60 @@ def local(host: str) -> bool:
         return False
 
 
+def default_state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "a2a-mcp"
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
-    url: str
+    agent: AcpAgent
     host: str = "127.0.0.1"
     port: int = 9000
     public_url: str | None = None
-    rpc_url: str | None = None
     description: str | None = None
     mcp_token: str | None = field(default=None, repr=False)
-    a2a_token: str | None = field(default=None, repr=False)
+    state_dir: Path = field(default_factory=default_state_dir)
+    namespace: str = field(init=False)
     max_concurrent: int = 8
     rate_limit: int = 60
     request_timeout: float = 30
     task_timeout: float = 600
-    poll_interval: float = 1
     request_ttl: int = 3600
     file_mode: Literal["off", "http", "shared"] = "off"
     file_dir: Path | None = None
     file_ttl: int = 86400
     max_file_size: int = 100 * 1024**2
     storage_limit: int = 1024**3
-    native_files: bool = False
-    agent: LocalAgent | AcpAgent | None = None
     instructions: str | None = field(default=None, repr=False)
     ssh_reverse: str | None = None
     ssh_remote_port: int | None = None
 
     def __post_init__(self) -> None:
-        if self.agent and (self.url != self.agent.url or self.rpc_url or self.a2a_token):
-            raise ValueError("Local agents cannot use an external A2A endpoint or credentials")
-        if self.agent and self.native_files:
-            raise ValueError("--native-files requires an external A2A server")
-        for url in [self.url, self.public_url, self.rpc_url]:
-            if url is not None:
-                check_url(url)
+        if self.public_url is not None:
+            check_url(self.public_url)
+        # Scope both native sessions and file capabilities to one server identity.
+        # Keep argv (which can contain credentials) out of the directory name.
+        homes = (
+            "HOME",
+            "CODEX_HOME",
+            "DSH_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "PI_CODING_AGENT_DIR",
+            "OPENCLAW_STATE_DIR",
+            "XDG_CONFIG_HOME",
+        )
+        identity = [
+            str(self.agent.cwd),
+            self.agent.command,
+            self.agent.env,
+            self.agent.mode,
+            self.agent.permission_mode,
+            self.port,
+            self.mcp_token,
+            [os.getenv(key) for key in homes],
+        ]
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        object.__setattr__(self, "namespace", digest[:32])
         if not (0 < self.port <= 65535):
             raise ValueError("port must be between 1 and 65535")
         if self.ssh_remote_port is not None:
@@ -81,9 +102,9 @@ class Settings:
                 raise ValueError("--ssh-remote-port must be between 1 and 65535")
         if self.ssh_reverse is not None:
             self._check_ssh()
-        for token in (self.mcp_token, self.a2a_token):
-            if token is not None and (not token or any(not 33 <= ord(c) <= 126 for c in token)):
-                raise ValueError("Tokens must contain only visible ASCII characters")
+        token = self.mcp_token
+        if token is not None and (not token or any(not 33 <= ord(c) <= 126 for c in token)):
+            raise ValueError("Tokens must contain only visible ASCII characters")
         if not local(self.host) and not self.mcp_token:
             raise ValueError("Set MCP_AUTH_TOKEN before listening outside loopback")
         if (
@@ -92,8 +113,6 @@ class Settings:
             and not self.mcp_token
         ):
             raise ValueError("Set MCP_AUTH_TOKEN when advertising an external URL")
-        if self.file_mode == "off" and self.native_files:
-            raise ValueError("--native-files requires file exchange to be enabled")
         if self.file_mode == "shared" and not hasattr(os, "O_NOFOLLOW"):
             raise ValueError("Shared mode needs POSIX file handles. Use --file-mode http here.")
         if self.file_mode == "shared" and self.file_dir is None:
@@ -103,7 +122,6 @@ class Settings:
         for value in (
             self.request_timeout,
             self.task_timeout,
-            self.poll_interval,
             self.max_concurrent,
             self.rate_limit,
             self.request_ttl,
@@ -112,7 +130,7 @@ class Settings:
             self.storage_limit,
         ):
             if not math.isfinite(value) or value <= 0:
-                raise ValueError("Limits, timeouts and intervals must be positive")
+                raise ValueError("Limits and timeouts must be positive")
 
     @property
     def base_url(self) -> str:

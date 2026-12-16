@@ -35,6 +35,7 @@ async def worker_stdio(
     agent: AcpAgent,
 ) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
     env = {k: v for k, v in os.environ.items() if k not in {"MCP_AUTH_TOKEN", "A2A_AUTH_TOKEN"}}
+    env.update(agent.env)
     if os.name != "posix":
         async with acp.spawn_stdio_transport(
             *agent.command,

@@ -5,14 +5,14 @@ import json
 import os
 import signal
 import sys
+from pathlib import Path
 
 import pytest
-from conftest import Agent, serve, upstream_app
 
 from a2a_mcp import tunnel
 from a2a_mcp.cli import parse_args
 
-SOURCE = ["--url", "http://127.0.0.1:12345"]
+SOURCE = ["--acp", sys.executable]
 
 
 @pytest.mark.parametrize(
@@ -135,58 +135,56 @@ async def test_cli_forward_lifecycle(tmp_path, monkeypatch, unused_tcp_port, den
         monkeypatch.setenv("DENY", "1")
     else:
         monkeypatch.delenv("DENY", raising=False)
-    cli = os.environ.get("BRIDGE_UNDER_TEST", "a2a-mcp")
+    cli = os.environ.get("BRIDGE_UNDER_TEST", str(Path(sys.executable).with_name("a2a-mcp")))
     port = unused_tcp_port
-    async with serve(upstream_app(Agent(), auth_token="upstream-token")) as url:
-        proc = await asyncio.create_subprocess_exec(
-            cli,
-            "--url",
-            url,
-            "--port",
-            str(port),
-            "--ssh-reverse",
-            "alice@remote",
-            "--ssh-remote-port",
-            "18011",
-            cwd=tmp_path,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            if deny:
-                _, log = await asyncio.wait_for(proc.communicate(), timeout=12)
-                assert proc.returncode != 0
-                assert b"--ssh-remote-port" in log and b"Remote MCP endpoint" not in log
-                assert b"private SSH diagnostics" not in log
-                return
-            log = bytearray()
-            async with asyncio.timeout(15):
-                for i in range(2):
-                    async for line in proc.stderr:
-                        log.extend(line)
-                        if b"Remote MCP endpoint" in line:
-                            assert b"http://127.0.0.1:18011/mcp" in line
-                            break
-                    else:
-                        pytest.fail(log.decode())
-                    child, spec = json.loads((tmp_path / "children").read_text().splitlines()[i])
-                    assert spec == f"127.0.0.1:18011:127.0.0.1:{port}"
-                    if i == 0:
-                        os.kill(child, signal.SIGTERM)
-            assert b"Reconnecting" in log and b"private SSH diagnostics" not in log
-            proc.terminate()
-            assert await asyncio.wait_for(proc.wait(), 8) == 0
-            with pytest.raises(ProcessLookupError):
-                os.kill(child, 0)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+    proc = await asyncio.create_subprocess_exec(
+        cli,
+        *SOURCE,
+        "--port",
+        str(port),
+        "--ssh-reverse",
+        "alice@remote",
+        "--ssh-remote-port",
+        "18011",
+        cwd=tmp_path,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        if deny:
+            _, log = await asyncio.wait_for(proc.communicate(), timeout=12)
+            assert proc.returncode != 0
+            assert b"--ssh-remote-port" in log and b"Remote MCP endpoint" not in log
+            assert b"private SSH diagnostics" not in log
+            return
+        log = bytearray()
+        async with asyncio.timeout(15):
+            for i in range(2):
+                async for line in proc.stderr:
+                    log.extend(line)
+                    if b"Remote MCP endpoint" in line:
+                        assert b"http://127.0.0.1:18011/mcp" in line
+                        break
+                else:
+                    pytest.fail(log.decode())
+                child, spec = json.loads((tmp_path / "children").read_text().splitlines()[i])
+                assert spec == f"127.0.0.1:18011:127.0.0.1:{port}"
+                if i == 0:
+                    os.kill(child, signal.SIGTERM)
+        assert b"Reconnecting" in log and b"private SSH diagnostics" not in log
+        proc.terminate()
+        assert await asyncio.wait_for(proc.wait(), 8) == 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 async def test_missing_ssh(tmp_path, monkeypatch):
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-token")
     monkeypatch.setenv("PATH", str(tmp_path))
-    cfg = parse_args(["codex", "--executable", sys.executable, "--ssh-reverse", "remote"])
+    cfg = parse_args([*SOURCE, "--ssh-reverse", "remote"])
     with pytest.raises(tunnel.TunnelError, match="OpenSSH client not found"):
         await tunnel.supervise(cfg)
 

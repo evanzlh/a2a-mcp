@@ -1,59 +1,50 @@
-"""Protocol-independent tool operations."""
+"""Delegate one turn per task. A caller disconnect never cancels the worker."""
 
 import asyncio
 import hashlib
 import json
+from contextlib import suppress
 
-from a2a.types import a2a_pb2 as a2a
-from a2a.utils.errors import (
-    ContentTypeNotSupportedError,
-    InvalidParamsError,
-    TaskNotCancelableError,
-    TaskNotFoundError,
-    UnsupportedOperationError,
-)
-
+from .acp_backend import AcpBackend, Turn
+from .config import Settings
 from .files.exchange import FileRef, Transfers
-from .files.store import Exchange, FileStore
+from .files.store import FileStore
 from .limits import BridgeError, Limits, Result
-from .local import AcpAgent
-from .upstream import AuthenticationError, Backend, Reply, render
 
 
 class Bridge:
-    def __init__(self, upstream: Backend) -> None:
-        self.upstream = upstream
-        self.cfg = upstream.cfg
-        self.limits = Limits(upstream, self._finished)
-        self.transfers = Transfers(FileStore(self.cfg)) if self.cfg.file_mode != "off" else None
-        self.sweeper = (
-            asyncio.create_task(self.transfers.store.cleanup()) if self.transfers else None
-        )
+    def __init__(self, cfg: Settings):
+        self.cfg = cfg
+        self.limits = Limits(cfg)
+        self.transfers = Transfers(FileStore(cfg)) if cfg.file_mode != "off" else None
+        self.backend = AcpBackend(cfg)
+        self.jobs: set[asyncio.Task[None]] = set()
+        if self.transfers:
+            self.jobs.add(asyncio.create_task(self.transfers.store.cleanup()))
 
     async def close(self) -> None:
         await self.limits.close()
-        if self.sweeper:
-            self.sweeper.cancel()
-            await asyncio.gather(self.sweeper, return_exceptions=True)
+        await self.backend.close()
+        for job in self.jobs:
+            job.cancel()
+        await asyncio.gather(*self.jobs, return_exceptions=True)
 
-    async def _finished(self, reply: a2a.Task) -> None:
-        # Close provider upload access even when the caller never reads the result.
-        if self.transfers and (ex := self.transfers.store.for_task(reply.id)):
-            await self.transfers.attach(reply, render(reply), ex)
-
-    async def _result(
-        self, reply: Reply, ex: Exchange | None = None, *, submitted: bool = False
-    ) -> Result:
-        if isinstance(reply, a2a.Task):
-            self.limits.observe(reply, submitted=submitted)
-            if not ex and self.transfers:
-                ex = self.transfers.store.for_task(reply.id)
-        result = render(reply)
-        if isinstance(self.cfg.agent, AcpAgent) and "permission_denied" in reply.metadata:
-            result["permission_denied"] = True
+    async def _watch(self, turn: Turn, request_id: str | None) -> None:
+        try:
+            async with asyncio.timeout(self.cfg.task_timeout):
+                await turn.done.wait()
+        except TimeoutError:
+            await self.backend.cancel(turn)
+        self.limits.retain(request_id, turn.expires)
+        # Seal the upload even if the client never asks for a result.
         if self.transfers:
+            await self._result(turn)
+
+    async def _result(self, turn: Turn) -> Result:
+        result = turn.snapshot()
+        if self.transfers and turn.done.is_set():
             try:
-                await self.transfers.attach(reply, result, ex)
+                await self.transfers.attach(result)
             except OSError:
                 result["file_warnings"] = ["File exchange unavailable. Check server storage."]
         return result
@@ -62,7 +53,6 @@ class Bridge:
         self,
         message: str,
         context_id: str | None = None,
-        task_id: str | None = None,
         request_id: str | None = None,
         files: list[FileRef] | None = None,
         accept_files: bool = False,
@@ -70,81 +60,48 @@ class Bridge:
         if not message.strip():
             raise BridgeError("message cannot be blank")
         attachments = files or []
-        if attachments and self.transfers:
+        if self.transfers:
             attachments = self.transfers.provider_inputs(attachments)
-        if not self.transfers and (attachments or accept_files):
+        elif attachments or accept_files:
             raise BridgeError("File exchange is disabled on this instance")
         payload = json.dumps(
-            [
-                message,
-                context_id,
-                task_id,
-                [file.model_dump() for file in attachments],
-                accept_files,
-            ],
+            [message, context_id, [file.model_dump() for file in attachments], accept_files],
             sort_keys=True,
         )
         digest = hashlib.sha256(payload.encode()).digest()
 
         async def submit() -> Result:
-            ex = None
-            if self.transfers:
-                parts, ex = await self.transfers.prepare(
-                    message, task_id, attachments, accept_files
-                )
+            if self.transfers and (attachments or accept_files):
+                store = self.transfers.store
+                ex = store.new_exchange(accept_files)
+                try:
+                    prompt = await self.transfers.prepare(message, attachments, ex)
+                    turn = self.backend.send(prompt, context_id)
+                except BaseException:
+                    store.discard(ex)
+                    raise
+                # Task IDs are process-local. Associate the exchange in memory,
+                # with no fallible I/O after the worker has accepted the prompt.
+                ex.task = turn.task_id
             else:
-                parts = [a2a.Part(text=message)]
-            try:
-                async with asyncio.timeout(self.cfg.request_timeout):
-                    reply = await self.upstream.send(parts, context_id, task_id, request_id)
-            except BridgeError:
-                raise
-            except AuthenticationError as exc:
-                raise BridgeError(str(exc)) from None
-            except TaskNotFoundError:
-                raise BridgeError("Task not found or expired") from None
-            except (InvalidParamsError, UnsupportedOperationError, ContentTypeNotSupportedError):
-                raise BridgeError(
-                    "Upstream rejected this message. Check task, context and input."
-                ) from None
-            except Exception:
-                raise BridgeError(
-                    "submission_unknown: no reliable acknowledgement from A2A. "
-                    "The task may have started. Do not resubmit with a new request_id."
-                ) from None
-            return await self._result(reply, ex, submitted=True)
+                turn = self.backend.send(message, context_id)
+            self.limits.retain(request_id, float("inf"))
+            watcher = asyncio.create_task(self._watch(turn, request_id))
+            self.jobs.add(watcher)
+            watcher.add_done_callback(self.jobs.discard)
+            return turn.snapshot()
 
-        return await self.limits.submit(request_id, digest, submit)
+        return await self.limits.submit(request_id, digest, self.backend.active, submit)
 
     async def get(self, task_id: str, wait_seconds: int = 0) -> Result:
-        try:
-            reply = await self.upstream.get(task_id, wait_seconds)
-        except AuthenticationError as exc:
-            raise BridgeError(str(exc)) from None
-        except TaskNotFoundError:
-            self.limits.release(task_id)
-            raise BridgeError("Task not found or expired") from None
-        except Exception:
-            raise BridgeError(
-                "Unable to query A2A. Retry get_task using the same task_id."
-            ) from None
-        return await self._result(reply)
+        turn = self.backend.find(task_id)
+        if wait_seconds and not turn.done.is_set():
+            with suppress(TimeoutError):
+                async with asyncio.timeout(wait_seconds):
+                    await turn.done.wait()
+        return await self._result(turn)
 
     async def cancel(self, task_id: str) -> Result:
-        try:
-            async with asyncio.timeout(self.cfg.request_timeout):
-                reply = await self.upstream.cancel(task_id)
-        except AuthenticationError as exc:
-            raise BridgeError(str(exc)) from None
-        except TaskNotFoundError:
-            self.limits.release(task_id)
-            raise BridgeError("Task not found or expired") from None
-        except TaskNotCancelableError:
-            raise BridgeError(
-                "Task cannot be canceled. Check get_task for its current state."
-            ) from None
-        except Exception:
-            raise BridgeError(
-                "Cancellation not confirmed. Check get_task before retrying."
-            ) from None
-        return await self._result(reply)
+        turn = self.backend.find(task_id)
+        await self.backend.cancel(turn)
+        return await self._result(turn)

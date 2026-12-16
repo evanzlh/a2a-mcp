@@ -10,22 +10,21 @@ import time
 from contextlib import asynccontextmanager
 
 import pytest
-from conftest import call, serve
+from conftest import backend, call, serve
 from mcp import Client
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from a2a_mcp.bridge import Bridge
 from a2a_mcp.cli import parse_args
 from a2a_mcp.server import application
-from a2a_mcp.upstream import connect
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TEST_ACP_HARNESSES") != "1",
     reason="See docs/acp-validation.md for prerequisites",
 )
 
+PRESET = {"codex-acp": "codex", "claude-agent-acp": "claude", "pi-acp": "pi"}
 MARKER = "fixture-84e7d1"
 
 
@@ -237,7 +236,7 @@ async def test_harness_tool_roundtrip(tmp_path, monkeypatch, agent, yolo):
         profile(monkeypatch, tmp_path, agent, url)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            args = ["--acp", agent, "--port", str(sock.getsockname()[1]), "--cwd", str(work)]
+            args = [PRESET[agent], "--port", str(sock.getsockname()[1]), "--cwd", str(work)]
             if agent == "claude-agent-acp":
                 args += ["--acp-mode", "default"]
             if yolo:
@@ -319,7 +318,7 @@ async def local_gateway(tmp_path, work, provider, monkeypatch):
                     break
             else:
                 pytest.fail("OpenClaw Gateway exited before binding")
-        yield ["acp", "--url", f"ws://127.0.0.1:{port}", "--token-file", str(root / "token")]
+        yield ["--url", f"ws://127.0.0.1:{port}", "--token-file", str(root / "token")]
     finally:
         if gateway.returncode is None:
             gateway.terminate()
@@ -347,9 +346,7 @@ async def session_args(agent, tmp_path, work, url, monkeypatch):
         root = tmp_path / ".omp" / "agent"
         root.mkdir(parents=True)
         (root / "models.yml").write_text(json.dumps(dict(providers=dict(localcheck=provider))))
-        yield ["acp", "--model", "localcheck/acp-test"]
-    elif agent == "codebuddy":
-        yield ["--acp"]
+        yield ["--model", "localcheck/acp-test"]
     else:
         yield []
 
@@ -381,21 +378,26 @@ async def test_harness_history_after_eviction(tmp_path, monkeypatch, agent):
     work.mkdir()
     stub = Starlette(routes=[Route("/{path:path}", model, methods=["GET", "POST"])])
     async with serve(stub) as url, session_args(agent, tmp_path, work, url, monkeypatch) as args:
-        cfg = parse_args(["--acp", agent, "--cwd", str(work), "--max-concurrent", "1", "--", *args])
-        async with connect(cfg) as backend:
-            bridge = Bridge(backend)
-            try:
-                context = None
-                for i, prompt in enumerate(turns):
-                    history.clear()
-                    task = await bridge.send(prompt, None if i == 2 else context)
-                    context = context or task["context_id"]
-                    result = await bridge.get(task["task_id"], 40)
-                    assert result["status"] == "completed" and "Verified" in result["message"], (
-                        result
-                    )
-                    expected = set(turns[: i + 1]) - {turns[2]} if i != 2 else {turns[2]}
-                    assert expected in history, history
-                    assert all(turns[2] not in h or len(h) == 1 for h in history)
-            finally:
-                await bridge.close()
+        cfg = parse_args(
+            [PRESET.get(agent, agent), "--cwd", str(work), "--max-concurrent", "1", "--", *args]
+        )
+        async with backend(cfg) as bridge:
+            context = None
+            for i, prompt in enumerate(turns):
+                history.clear()
+                task = await bridge.send(prompt, None if i == 2 else context)
+                context = context or task["context_id"]
+                result = await bridge.get(task["task_id"], 40)
+                assert result["status"] == "completed" and "Verified" in result["message"], result
+                expected = set(turns[: i + 1]) - {turns[2]} if i != 2 else {turns[2]}
+                assert expected in history, history
+                assert all(turns[2] not in h or len(h) == 1 for h in history)
+        # Reopen the same instance from disk, with no live worker or in-memory ID map.
+        history.clear()
+        async with backend(cfg) as restarted:
+            task = await restarted.send("after restart", context)
+            result = await restarted.get(task["task_id"], 40)
+            assert result["status"] == "completed" and "Verified" in result["message"], result
+            assert result["context_id"] == context
+            assert {turns[0], turns[1], turns[3]} in history, history
+            assert all(turns[2] not in h for h in history)

@@ -1,4 +1,4 @@
-"""Single-agent A2A to MCP bridge."""
+"""Single-agent ACP to MCP bridge."""
 
 from importlib.metadata import version
 

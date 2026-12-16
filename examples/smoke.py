@@ -1,4 +1,4 @@
-"""Start a real adapter and CLI, exercise the MCP client, then tear both down."""
+"""Start an offline ACP peer and the CLI, exercise the MCP client, then tear both down."""
 
 import argparse
 import asyncio
@@ -62,15 +62,17 @@ async def check(port):
         card = await call("get_agent_card")
         assert set(card) == {"name", "description", "instructions"}
         assert card["name"] == "Postcard" and "city name" in card["instructions"]
-        submitted = await call(
-            "send_message", message="postcard", accept_files=True, request_id="demo-1"
+        submitted = await call("send_message", message="Shanghai", request_id="demo-1")
+        first = await call("get_task", task_id=submitted["task_id"], wait_seconds=5)
+        assert first["status"] == "completed" and first["message"] == "City saved.", first
+        second = await call(
+            "send_message",
+            message="Write a postcard",
+            context_id=first["context_id"],
+            accept_files=True,
+            request_id="demo-2",
         )
-        task = submitted["task_id"]
-        pause = await call("get_task", task_id=task, wait_seconds=5)
-        assert pause["status"] == "input_required", pause
-        print(pause["message"])
-        await call("send_message", message="Shanghai", task_id=task, request_id="demo-2")
-        final = await call("get_task", task_id=task, wait_seconds=5)
+        final = await call("get_task", task_id=second["task_id"], wait_seconds=5)
         assert final["status"] == "completed", final
         async with httpx.AsyncClient(trust_env=False) as http:
             file = final["files"][0]
@@ -80,28 +82,34 @@ async def check(port):
 
 
 async def main(executable):
-    upstream = free_port()
-    with process(
-        sys.executable, str(Path(__file__).with_name("demo_agent.py")), "--port", str(upstream)
-    ) as provider:
-        await ready(provider, upstream)
-        port = free_port()
-        with (
-            tempfile.TemporaryDirectory() as root,
-            process(
-                executable,
-                "--url",
-                f"http://127.0.0.1:{upstream}",
-                "--port",
-                str(port),
-                "--enable-files",
-                "--file-dir",
-                root,
-            ) as bridge,
-        ):
+    port = free_port()
+    with tempfile.TemporaryDirectory() as root:
+        guide = Path(root) / "guide.md"
+        guide.write_text("Send a city name, then ask for a postcard in the same context.")
+        with process(
+            executable,
+            "--acp",
+            sys.executable,
+            "--cwd",
+            root,
+            "--state-dir",
+            str(Path(root) / "state"),
+            "--name",
+            "Postcard",
+            "--instructions",
+            str(guide),
+            "--port",
+            str(port),
+            "--file-mode",
+            "shared",
+            "--file-dir",
+            str(Path(root) / "files"),
+            "--",
+            str(Path(__file__).with_name("demo_agent.py").resolve()),
+        ) as bridge:
             await ready(bridge, port)
             await check(port)
-    print("PASS: A2A -> MCP, multi-turn task and file download")
+    print("PASS: ACP to MCP, multi-turn task and file download")
 
 
 if __name__ == "__main__":

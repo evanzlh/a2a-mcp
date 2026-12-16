@@ -1,143 +1,98 @@
-"""Isolation, serialization and shutdown for single-session CLI backends."""
+"""Checkpoint isolation, expiry and failure handling with an independent ACP process."""
 
 import asyncio
-import os
-import sys
-from pathlib import Path
-from types import SimpleNamespace
+import sqlite3
+from dataclasses import replace
 
 import pytest
-from a2a_adapter import CancelledByAdapterError
-from a2a_adapter.integrations.omp import OmpAdapter
+from conftest import backend, worker
 
-from a2a_mcp import adapters
-from a2a_mcp.bridge import Bridge
-from a2a_mcp.cli import parse_args
-from a2a_mcp.upstream import connect
-
-PI_RPC = """
-import json, sys
-from pathlib import Path
-
-session = sys.argv[sys.argv.index("--session-id") + 1]
-folder = Path(sys.argv[sys.argv.index("--session-dir") + 1])
-history = folder / "history"
-for line in sys.stdin:
-    req = json.loads(line)
-    print(json.dumps({"type":"response", "id":req["id"], "success":True,
-                      "data":{"sessionId":session}}), flush=True)
-    if req["type"] == "prompt":
-        prev = history.read_text() if history.exists() else ""
-        answer = prev + req["message"]
-        history.write_text(answer)
-        print(json.dumps({"type":"message_update",
-                          "assistantMessageEvent":{"type":"text_delta","delta":answer}}))
-        print(json.dumps({"type":"agent_settled"}), flush=True)
-"""
+from a2a_mcp.config import Settings
+from a2a_mcp.limits import BridgeError
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX executable test")
-async def test_pi_rpc_reopens_only_the_requested_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.delenv("A2A_AUTH_TOKEN", raising=False)
-    exe = tmp_path / "test-pi"
-    exe.write_text("#!/usr/bin/env python3\n" + PI_RPC)
-    exe.chmod(0o700)
-    cfg = parse_args(
-        ["pi", "--executable", str(exe), "--cwd", str(tmp_path), "--poll-interval", ".02"]
-    )
-    async with connect(cfg) as upstream:
-        bridge = Bridge(upstream)
-
-        async def turn(message, context_id=None):
-            task = await bridge.send(message, context_id=context_id)
-            result = await bridge.get(task["task_id"], wait_seconds=5)
-            assert result["status"] == "completed", result
-            return result
-
-        try:
-            first = await turn("first")
-            other = await turn("other")
-            assert other["message"] == "other" and other["context_id"] != first["context_id"]
-            follow = await turn(" again", first["context_id"])
-            assert follow["message"] == "first again"
-        finally:
-            await bridge.close()
+@pytest.fixture
+def cfg(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_ACP_VARIANT", "load")
+    return Settings(worker(tmp_path), state_dir=tmp_path / "private", mcp_token="private-token")
 
 
-@pytest.mark.parametrize("mode", ["default", "yolo"])
-async def test_omp_approval_mode(tmp_path, monkeypatch, mode):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    cfg = parse_args(
-        ["omp", "--cwd", str(tmp_path), "--executable", sys.executable, "--permission-mode", mode]
-    )
-    commands = []
-
-    async def capture(worker, *args, **kwargs):
-        commands.append(worker._create_rpc()._build_args(worker.session_dir))
-        yield "ok"
-
-    monkeypatch.setattr(OmpAdapter, "stream", capture)
-    async with connect(cfg) as upstream:
-        bridge = Bridge(upstream)
-        try:
-            task = await bridge.send("first")
-            result = await bridge.get(task["task_id"], wait_seconds=5)
-            assert result["status"] == "completed", result
-        finally:
-            await bridge.close()
-    (command,) = commands
-    if mode == "yolo":
-        assert command[-2:] == ["--approval-mode", "yolo"]
-    else:
-        assert "--approval-mode" not in command
+async def completed(bridge, message, context=None):
+    sent = await bridge.send(message, context_id=context)
+    answer = await bridge.get(sent["task_id"], 5)
+    assert answer["status"] == "completed", answer
+    return answer
 
 
-@pytest.mark.parametrize("kind", ["pi", "omp"])
-async def test_context_queues_cancel_and_close(tmp_path, monkeypatch, kind):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    started = asyncio.Queue()
-    closed = []
+async def test_restart_isolation(cfg, tmp_path):
+    async with backend(cfg) as bridge:
+        first = await completed(bridge, "do not persist this prompt")
+        path = bridge.backend.store.path
+        assert b"private-token" not in path.read_bytes()
+        assert b"do not persist this prompt" not in path.read_bytes()
+        assert "private-token" not in str(path)
+    ctx = first["context_id"]
+    for other in (
+        replace(cfg, port=5544),
+        replace(cfg, mcp_token="another"),
+        replace(cfg, state_dir=tmp_path / "other"),
+        replace(cfg, agent=replace(cfg.agent, permission_mode="yolo")),
+        replace(cfg, agent=replace(cfg.agent, mode="review")),
+        replace(cfg, agent=replace(cfg.agent, cwd=tmp_path.parent)),
+        replace(cfg, agent=replace(cfg.agent, command=(*cfg.agent.command, "--extra"))),
+    ):
+        async with backend(other) as restarted:
+            with pytest.raises(BridgeError, match="expired"):
+                await restarted.send("no", ctx)
+    async with backend(cfg) as restarted:
+        with pytest.raises(BridgeError, match="expired"):
+            await restarted.get(first["task_id"])
+        for unknown in ["local-session", "../arbitrary", "' OR 1=1 --"]:
+            with pytest.raises(BridgeError, match="expired"):
+                await restarted.send("no", unknown)
+        answer = await completed(restarted, "continued", ctx)
+        assert answer["context_id"] == ctx and answer["message"] == "2 unspecified continued"
 
-    class Worker:
-        def __init__(self, options):
-            self.directory = Path(options["session_dir"])
-            self.release = asyncio.Event()
 
-        async def stream(self, text, context_id, **kwargs):
-            started.put_nowait((text, self.directory))
-            await self.release.wait()
-            yield text
+async def test_expiry_across_restart(cfg):
+    cfg = replace(cfg, request_ttl=1)
+    async with backend(cfg) as bridge:
+        ctx = (await completed(bridge, "one"))["context_id"]
+    await asyncio.sleep(1.05)
+    async with backend(cfg) as restarted:
+        with pytest.raises(BridgeError, match="expired"):
+            await restarted.send("no", ctx)
 
-        async def close(self):
-            self.release.set()
-            closed.append(self.directory)
 
-        async def cancel(self, context_id, **kwargs):
-            self.release.set()
+async def test_canceled_followup_cannot_reload_stale_checkpoint(cfg):
+    async with backend(cfg) as bridge:
+        ctx = (await completed(bridge, "one"))["context_id"]
+        followup = await bridge.send("hold", ctx)
+        await bridge.cancel(followup["task_id"])
+    async with backend(cfg) as restarted:
+        with pytest.raises(BridgeError, match="expired"):
+            await restarted.send("no", ctx)
 
-    monkeypatch.setattr(adapters, "load_adapter", Worker)
-    adapter = adapters.local_adapter({"adapter": kind, "working_dir": str(tmp_path)})
 
-    def start(label, conversation):
-        context = SimpleNamespace(task_id=label)
-        return asyncio.create_task(adapter.invoke(label, conversation, context=context))
+async def test_checkpoint_write_failure_preserves_completed_reply(cfg, monkeypatch):
+    def fail(*args):
+        raise sqlite3.OperationalError("private path")
 
-    async with asyncio.timeout(4):
-        first = start("first", "../outside")
-        _, directory = await started.get()
-        assert directory.resolve().is_relative_to(adapter.root)
-        queued = start("queued", "../outside")
-        other = start("other", "different")
-        name, second = await started.get()
-        assert name == "other" and directory != second
-        await adapter.cancel(context=SimpleNamespace(task_id="queued"))
-        await adapter.cancel(context=SimpleNamespace(task_id="first"))
-        await first
-        with pytest.raises(CancelledByAdapterError):
-            await queued
-        assert not other.done()
-        await adapter.close()
-        await other
-        assert started.empty() and set(closed) == {directory, second}
-        assert not adapter.workers
+    async with backend(cfg) as bridge:
+        monkeypatch.setattr(bridge.backend.store, "save", fail)
+        result = await completed(bridge, "ok")
+        assert result["message"] == "1 unspecified ok" and result["session_warning"]
+        assert "private path" not in str(result)
+
+
+async def test_restore_failure_before_dispatch_keeps_checkpoint(cfg, monkeypatch):
+    async with backend(cfg) as bridge:
+        ctx = (await completed(bridge, "one"))["context_id"]
+    monkeypatch.setenv("TEST_ACP_VARIANT", "broken")
+    async with backend(cfg) as broken:
+        failed = await broken.send("must-not-execute", ctx)
+        assert (await broken.get(failed["task_id"], 5))["status"] == "failed"
+    monkeypatch.setenv("TEST_ACP_VARIANT", "load")
+    async with backend(cfg) as restarted:
+        answer = await completed(restarted, "try again", ctx)
+        assert answer["message"] == "2 unspecified try again"

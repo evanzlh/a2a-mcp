@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import mimetypes
-import os
 import secrets
 import shutil
 import tempfile
@@ -73,14 +72,8 @@ Record = TypeVar("Record", Item, Exchange)
 class FileStore:
     def __init__(self, cfg: Settings) -> None:
         self.cfg = cfg
-        root = (
-            cfg.file_dir
-            or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "a2a-mcp"
-        )
-        identity = f"{cfg.url}|{cfg.port}|{cfg.file_mode}"
-        if cfg.agent:
-            identity += f"|{cfg.agent.cwd}"
-        self.root = root.expanduser().resolve() / hashlib.sha256(identity.encode()).hexdigest()[:16]
+        root = (cfg.file_dir or cfg.state_dir).expanduser().resolve()
+        self.root = root / f"{cfg.namespace}-{cfg.file_mode}"
         self.private = self.root / "private"
         self.shared = self.root / "shared"
         self.inbox = root.expanduser().resolve() / "inbox"
@@ -271,6 +264,13 @@ class FileStore:
         self.items[item.key] = completed
         self.used += size
 
+    def discard(self, ex: Exchange) -> None:
+        self._path(ex).unlink(missing_ok=True)
+        if self.cfg.file_mode == "shared":
+            shutil.rmtree(self.shared / ex.key, ignore_errors=True)
+        if self.exchanges.pop(ex.key, None):
+            self.used -= ex.input_size
+
     def sweep(self) -> None:
         now = time.time()
         for item in list(self.items.values()):
@@ -283,11 +283,7 @@ class FileStore:
                 del self.items[item.key]
         for ex in list(self.exchanges.values()):
             if ex.expires <= now:
-                self._path(ex).unlink(missing_ok=True)
-                if self.cfg.file_mode == "shared":
-                    shutil.rmtree(self.shared / ex.key, ignore_errors=True)
-                self.used -= ex.input_size
-                del self.exchanges[ex.key]
+                self.discard(ex)
 
     async def cleanup(self) -> None:
         while True:

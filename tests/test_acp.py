@@ -1,4 +1,4 @@
-"""Drive the experimental backend through MCP and an independent ACP subprocess."""
+"""Drive the ACP backend through MCP and an independent ACP subprocess."""
 
 import asyncio
 import os
@@ -9,14 +9,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import call, serve
+from conftest import backend, call, serve
 from mcp import Client
 
-from a2a_mcp.bridge import Bridge
 from a2a_mcp.cli import parse_args
 from a2a_mcp.limits import BridgeError
 from a2a_mcp.server import application
-from a2a_mcp.upstream import connect
 
 
 def config(cwd, *options):
@@ -37,16 +35,6 @@ def config(cwd, *options):
             "one argument",
         ]
     )
-
-
-@asynccontextmanager
-async def backend(cfg):
-    async with connect(cfg) as agent:
-        bridge = Bridge(agent)
-        try:
-            yield bridge
-        finally:
-            await bridge.close()
 
 
 @pytest.mark.parametrize(
@@ -121,8 +109,6 @@ async def test_acp_progress_cancel_and_concurrency(tmp_path, monkeypatch):
             await bridge.send("overlap", a["context_id"])
         with pytest.raises(BridgeError, match="expired"):
             await bridge.send("other", "local-session")
-        with pytest.raises(BridgeError, match="context_id"):
-            await bridge.send("follow", task_id=a["task_id"])
         waiter = asyncio.create_task(bridge.get(a["task_id"], 5))
         b = await bridge.send("parallel")
         assert (await bridge.get(b["task_id"], 5))["message"] == "1 unspecified parallel"
@@ -305,25 +291,6 @@ async def test_acp_oversize_reply_and_recovery(tmp_path):
         assert (await bridge.get(second["task_id"], 5))["message"] == "2 unspecified ok"
 
 
-async def test_acp_and_url_can_load_without_adapter():
-    # conftest imports the adapter to provide an independent A2A fixture.
-    # Check import isolation in a fresh Python process.
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        """
-import sys
-sys.modules['a2a_adapter'] = None
-from a2a_mcp.cli import parse_args
-from a2a_mcp.acp_backend import AcpBackend
-from a2a_mcp.server import application
-parse_args(['--acp',sys.executable])
-parse_args(['--url','http://localhost:19001'])
-""",
-    )
-    assert await process.wait() == 0
-
-
 async def test_acp_full_capacity_replay_and_history_bound(tmp_path):
     from a2a_mcp.acp_backend import _MAX_TASKS
 
@@ -348,8 +315,17 @@ async def test_acp_full_capacity_replay_and_history_bound(tmp_path):
         async with asyncio.TaskGroup() as group:
             for index in range(workers):
                 group.create_task(sequence(index))
-        assert len(bridge.upstream.turns) == _MAX_TASKS
-        assert len(bridge.upstream.jobs) == workers
+        assert len(bridge.backend.turns) == _MAX_TASKS
+        assert len(bridge.backend.jobs) == workers
         with pytest.raises(BridgeError, match="history is full"):
             await bridge.send("overflow")
-    assert not bridge.upstream.jobs
+    assert not bridge.backend.jobs
+
+
+async def test_active_request_does_not_expire_during_run(tmp_path):
+    async with backend(config(tmp_path, "--request-ttl", "1")) as bridge:
+        first = await bridge.send("hold", request_id="one")
+        await wait_progress(bridge, first)
+        await asyncio.sleep(1.1)
+        assert await bridge.send("hold", request_id="one") == first
+        await bridge.cancel(first["task_id"])

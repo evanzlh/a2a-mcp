@@ -1,18 +1,17 @@
-"""Experimental direct ACP transport. Each live MCP context owns one stdio worker."""
+"""Direct ACP transport. Each live MCP context owns one stdio worker."""
 
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from io import StringIO
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import acp
-from a2a.types import a2a_pb2 as a2a
-from a2a.utils.errors import TaskNotFoundError
 from acp import schema
 from acp.client import ClientSideConnection
 from acp.task import MessageSender
@@ -20,8 +19,8 @@ from acp.task import MessageSender
 from . import __version__
 from .acp_process import worker_stdio
 from .config import Settings
-from .limits import BridgeError
-from .local import AcpAgent
+from .limits import BridgeError, Result
+from .sessions import SessionStore
 
 log = logging.getLogger(__name__)
 _MAX_REPLY = 2 * 1024 * 1024
@@ -53,18 +52,23 @@ class _AgentStdio(MessageSender):
         return None
 
 
+Status = Literal["working", "completed", "failed", "canceled"]
+
+
 @dataclass
-class _Turn:
+class Turn:
     context_id: str
     prompt: str
     task_id: str = field(default_factory=lambda: uuid4().hex)
     done: asyncio.Event = field(default_factory=asyncio.Event)
-    state: a2a.TaskState = a2a.TASK_STATE_WORKING
+    state: Status = "working"
     message: str = ""
     denied: bool = False
+    checkpointed: bool = False
+    session_warning: str = ""
     expires: float = float("inf")
 
-    def finish(self, state: a2a.TaskState, message: str, ttl: int) -> None:
+    def finish(self, state: Status, message: str, ttl: int) -> None:
         if self.done.is_set():
             return
         self.state, self.message = state, message
@@ -72,24 +76,18 @@ class _Turn:
         self.expires = time.monotonic() + ttl
         self.done.set()
 
-    def snapshot(self) -> a2a.Task:
-        # No mutable protobuf is shared with callers or the request replay cache.
-        task = a2a.Task(id=self.task_id, context_id=self.context_id)
-        task.status.state = self.state
+    def snapshot(self) -> Result:
+        result: Result = dict(
+            task_id=self.task_id,
+            context_id=self.context_id,
+            status=self.state,
+            message=self.message,
+        )
         if self.denied:
-            task.metadata["permission_denied"] = True
-        if self.message:
-            task.status.message.parts.add(text=self.message)
-        return task
-
-
-@dataclass(frozen=True)
-class _Saved:
-    """One bridge-issued context, never a client-supplied native session ID."""
-
-    session_id: str
-    expires: float
-    retired: asyncio.Event
+            result["permission_denied"] = True
+        if self.session_warning:
+            result["session_warning"] = self.session_warning
+        return result
 
 
 async def _close_session(conn: ClientSideConnection, session_id: str) -> None:
@@ -101,10 +99,11 @@ async def _close_session(conn: ClientSideConnection, session_id: str) -> None:
 class _Session:
     """Own the subprocess and serialize prompts. Never trust caller-supplied ACP session IDs."""
 
-    def __init__(self, owner: "AcpBackend", turn: _Turn, saved: _Saved | None):
+    def __init__(self, owner: "AcpBackend", turn: Turn, saved: str | None):
         self.owner = owner
         self.turn = turn
         self.session_id: str | None = None
+        self.reader: asyncio.StreamReader | None = None
         self.ready = asyncio.Event()
         self.text = StringIO()
         self.tools = 0
@@ -113,7 +112,7 @@ class _Session:
         self.can_restore = False
         self.job = asyncio.create_task(self.run(saved))
 
-    def submit(self, turn: _Turn) -> None:
+    def submit(self, turn: Turn) -> None:
         if not self.turn.done.is_set():
             raise BridgeError("This context is busy. Wait for its current task to finish.")
         self.turn = turn
@@ -177,28 +176,40 @@ class _Session:
         finally:
             self.prompting = False
         reason = response.stop_reason
+        state: Status
         if reason == "cancelled":
-            state, reply = a2a.TASK_STATE_CANCELED, ""
+            state, reply = "canceled", ""
         elif self.text.tell() > _MAX_REPLY:
-            state, reply = a2a.TASK_STATE_FAILED, "ACP reply too large. Use file exchange."
+            state, reply = "failed", "ACP reply too large. Use file exchange."
         elif reason != "end_turn":
-            state, reply = a2a.TASK_STATE_FAILED, f"ACP stopped: {reason}."
+            state, reply = "failed", f"ACP stopped: {reason}."
         elif not self.text.tell() and self.turn.denied:
-            state, reply = a2a.TASK_STATE_FAILED, "ACP tool permission denied."
+            state, reply = "failed", "ACP tool permission denied."
         else:
-            state, reply = a2a.TASK_STATE_COMPLETED, self.text.getvalue()
+            state, reply = "completed", self.text.getvalue()
         self.text.close()
+        if state == "completed" and self.can_restore:
+            try:
+                self.owner.store.save(self.turn.context_id, self.session_id)
+                self.turn.checkpointed = True
+            except sqlite3.Error:
+                # The prompt has already executed. Do not turn a storage failure
+                # into a failed task that the caller might retry.
+                self.turn.session_warning = "Could not save the session for later recovery."
+                log.warning("Could not persist ACP session")
+
         self.turn.finish(state, reply, self.owner.cfg.request_ttl)
 
-    async def run(self, saved: _Saved | None) -> None:
+    async def run(self, saved: str | None) -> None:
         agent = self.owner.agent
         cwd = str(agent.cwd)
 
         failure = "ACP agent disconnected. Check the executable and its login."
         try:
-            if saved:
-                # The retiring process may still be flushing history or releasing a lock.
-                await saved.retired.wait()
+            previous = self.owner.retiring.get(self.turn.context_id)
+            if previous:
+                # Wait until native history has been flushed and the old process is gone.
+                await asyncio.wait([previous])
             # The SDK router accepts partial clients. Do not register filesystem, terminal
             # or other optional handlers; we don't advertise these capabilities.
             async with (
@@ -206,6 +217,7 @@ class _Session:
                 worker_stdio(agent) as (reader, writer),
                 AsyncExitStack() as stack,
             ):
+                self.reader = reader
                 conn = acp.connect_to_agent(cast(acp.Client, self), _AgentStdio(reader, writer))
                 stack.push_async_callback(conn.close)
                 async with asyncio.timeout(self.owner.cfg.request_timeout):
@@ -222,17 +234,13 @@ class _Session:
                     if saved:
                         failure = "Could not restore the ACP context. Start a new task."
                         if sessions.resume is not None:
-                            await conn.resume_session(
-                                session_id=saved.session_id, cwd=cwd, mcp_servers=[]
-                            )
+                            await conn.resume_session(session_id=saved, cwd=cwd, mcp_servers=[])
                         elif caps.load_session:
                             # History replay occurs before _prompt enables session updates.
-                            await conn.load_session(
-                                session_id=saved.session_id, cwd=cwd, mcp_servers=[]
-                            )
+                            await conn.load_session(session_id=saved, cwd=cwd, mcp_servers=[])
                         else:
                             return
-                        self.session_id = saved.session_id
+                        self.session_id = saved
                     else:
                         session = await conn.new_session(cwd=cwd, mcp_servers=[])
                         self.session_id = session.session_id
@@ -241,11 +249,15 @@ class _Session:
                     if agent.mode:
                         failure = "Could not set the requested ACP session mode."
                         await conn.set_session_mode(session_id=self.session_id, mode_id=agent.mode)
+                if saved:
+                    self.owner.store.consume(self.turn.context_id, saved)
                 failure = "ACP prompt failed or the agent disconnected."
                 while True:
                     self.ready.clear()
                     await self._prompt(conn)
                     await self.ready.wait()
+        except BridgeError as exc:
+            failure = str(exc)
         except acp.RequestError as exc:
             if exc.code == -32000:
                 failure = "ACP authentication required. Log in on the server and start a new task."
@@ -257,107 +269,88 @@ class _Session:
         finally:
             if self.owner.sessions.get(self.turn.context_id) is self:
                 del self.owner.sessions[self.turn.context_id]
-            self.turn.finish(a2a.TASK_STATE_FAILED, failure, self.owner.cfg.request_ttl)
+            self.turn.finish("failed", failure, self.owner.cfg.request_ttl)
 
 
 class AcpBackend:
-    def __init__(self, cfg: Settings, agent: AcpAgent):
+    def __init__(self, cfg: Settings):
         self.cfg = cfg
-        self.agent = agent
-        self.card: dict[str, Any] = {
-            "name": agent.name,
-            "description": cfg.description or "",
-        }
+        self.agent = cfg.agent
+        self.store = SessionStore(cfg)
         self.slots = asyncio.Semaphore(cfg.max_concurrent)
         self.sessions: dict[str, _Session] = {}
-        self.saved: dict[str, _Saved] = {}
-        self.turns: dict[str, _Turn] = {}
+        self.retiring: dict[str, asyncio.Task[None]] = {}
+        self.turns: dict[str, Turn] = {}
         self.jobs: set[asyncio.Task[None]] = set()
         self.sweeper = asyncio.create_task(self._sweep())
 
+    @property
+    def active(self) -> int:
+        return sum(not s.turn.done.is_set() for s in self.sessions.values())
+
     def _retire(self, session: _Session) -> None:
-        self.sessions.pop(session.turn.context_id, None)
+        context = session.turn.context_id
+        del self.sessions[context]
+        self.retiring[context] = session.job
+        session.job.add_done_callback(lambda _: self.retiring.pop(context, None))
         session.job.cancel()
 
     def _prune(self) -> None:
         now = time.monotonic()
         for session in list(self.sessions.values()):
-            if session.turn.expires <= now:
+            if session.turn.expires <= now or (
+                session.turn.done.is_set() and session.reader and session.reader.at_eof()
+            ):
                 self._retire(session)
-        self.saved = {k: v for k, v in self.saved.items() if v.expires > now}
         self.turns = {k: v for k, v in self.turns.items() if v.expires > now}
 
     async def _sweep(self) -> None:
         while True:
             await asyncio.sleep(min(60, self.cfg.request_ttl))
             self._prune()
+            try:
+                self.store.prune()
+            except sqlite3.Error:
+                log.warning("Could not prune expired ACP sessions")
 
-    async def send(
-        self,
-        parts: list[a2a.Part],
-        context_id: str | None,
-        task_id: str | None,
-        request_id: str | None,
-    ) -> a2a.Task:
-        if task_id:
-            raise BridgeError("ACP follow-ups require context_id, not task_id.")
+    def send(self, prompt: str, context_id: str | None) -> Turn:
         self._prune()
         if len(self.turns) >= _MAX_TASKS:
             raise BridgeError("ACP task history is full. Retry after older tasks expire.")
-        turn = _Turn(context_id or uuid4().hex, "".join(part.text for part in parts))
+        turn = Turn(context_id or uuid4().hex, prompt)
         if context_id and context_id in self.sessions:
-            self.sessions[context_id].submit(turn)
+            session = self.sessions[context_id]
+            if session.turn.checkpointed:
+                assert session.session_id
+                self.store.consume(context_id, session.session_id)
+            session.submit(turn)
         else:
-            if context_id and context_id not in self.saved:
-                raise BridgeError("Unknown or expired ACP context. Start a new task.")
+            if self.active >= self.cfg.max_concurrent:
+                raise BridgeError("All ACP workers are busy.")
+            saved = self.store.lookup(context_id) if context_id else None
             if len(self.sessions) >= self.cfg.max_concurrent:
-                # Evict only idle subprocesses. Their completed results stay queryable.
+                # Running turns expire at infinity and so can never be evicted.
                 oldest = min(self.sessions.values(), key=lambda s: s.turn.expires)
-                if not oldest.turn.done.is_set():
-                    raise BridgeError("All ACP workers are busy.")
-                if (
-                    oldest.can_restore
-                    and oldest.session_id
-                    and oldest.turn.state == a2a.TASK_STATE_COMPLETED
-                ):
-                    retired = asyncio.Event()
-                    oldest.job.add_done_callback(lambda _: retired.set())
-                    self.saved[oldest.turn.context_id] = _Saved(
-                        oldest.session_id, oldest.turn.expires, retired
-                    )
                 self._retire(oldest)
-            session = _Session(self, turn, self.saved.pop(turn.context_id, None))
+            session = _Session(self, turn, saved)
             self.sessions[turn.context_id] = session
             self.jobs.add(session.job)
             session.job.add_done_callback(self.jobs.discard)
         self.turns[turn.task_id] = turn
-        return turn.snapshot()
-
-    def _find(self, task_id: str) -> _Turn:
-        turn = self.turns.get(task_id)
-        if not turn or turn.expires <= time.monotonic():
-            raise TaskNotFoundError()
         return turn
 
-    async def snapshot(self, task_id: str) -> a2a.Task:
-        return self._find(task_id).snapshot()
+    def find(self, task_id: str) -> Turn:
+        turn = self.turns.get(task_id)
+        if not turn or turn.expires <= time.monotonic():
+            raise BridgeError("Task not found or expired")
+        return turn
 
-    async def get(self, task_id: str, wait_seconds: float = 0) -> a2a.Task:
-        turn = self._find(task_id)
-        if wait_seconds and not turn.done.is_set():
-            with suppress(TimeoutError):
-                async with asyncio.timeout(wait_seconds):
-                    await turn.done.wait()
-        return turn.snapshot()
-
-    async def cancel(self, task_id: str) -> a2a.Task:
-        turn = self._find(task_id)
+    async def cancel(self, turn: Turn) -> None:
         if not turn.done.is_set():
             session = self.sessions[turn.context_id]
             self._retire(session)
-            turn.finish(a2a.TASK_STATE_CANCELED, "", self.cfg.request_ttl)
-            await asyncio.shield(asyncio.gather(session.job, return_exceptions=True))
-        return turn.snapshot()
+            turn.finish("canceled", "", self.cfg.request_ttl)
+            await asyncio.wait([session.job])
 
     async def close(self) -> None:
         self.sweeper.cancel()
