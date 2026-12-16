@@ -16,7 +16,7 @@ MCP Client ─── /mcp ───► a2a-mcp ─── JSON-RPC ──► A2A 
 uv run --locked a2a-mcp --acp agy --name Antigravity --port 8012 -- acp
 ```
 
-在提供方安装对应的 Agent 或 ACP 适配器。此命令会在首次委派时启动 `agy acp`。默认拒绝发给桥接器的审批请求，Agent 自身允许的操作仍可直接执行。参见[启动示例、会话与权限边界](docs/acp.md)。
+在提供方安装对应的 Agent 或 ACP 适配器。此命令会在首次委派时启动 `agy acp`。默认拒绝发给桥接器的审批请求，Agent 自身允许的操作仍可直接执行。参见[启动示例、会话与权限边界](docs/acp.md)和[八种 Agent 的对照测试](docs/acp-validation.md)。
 
 ## 直接启动本地 Agent
 
