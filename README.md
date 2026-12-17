@@ -59,19 +59,22 @@ a2a-mcp codex --port 8011 --name Reviewer \
 
 | 工具 | 用途 |
 | --- | --- |
-| `get_agent_card()` | 获取名称、说明和可选的委派指南 |
-| `send_message(message, context_id?, request_id?)` | 异步提交，立即取得 `task_id` 和 `context_id` |
+| `get_agent_card()` | 获取名称、说明、任务时限 `limits` 和可选的委派指南 |
+| `send_message(message, context_id?, request_id?, timeout_seconds?)` | 异步提交，立即取得 `task_id` 和 `context_id`。可以单独指定本轮的执行时限 |
 | `get_task(task_id, wait_seconds=0)` | 即时查询或等待终态，单次等待上限 300 秒 |
 | `cancel_task(task_id)` | 请求取消任务，检查返回状态 |
 | `prepare_upload(filename, size?)` | 启用文件交换时额外提供。此时 `send_message` 也接受 `files` 和 `accept_files` |
 
 ```text
-send_message(message="检查最近的变更", request_id="review-1")
+send_message(message="排查过去一小时的现场日志", request_id="logs-1", timeout_seconds=4500)
 get_task(task_id="<返回的任务 ID>", wait_seconds=30)
-send_message(message="补充测试建议", context_id="<原会话 ID>", request_id="review-2")
+send_message(message="整理根因和复现步骤", context_id="<原会话 ID>", request_id="logs-2")
 ```
 
+**任务时限和轮询等待相互独立。** 默认每轮最多执行 30 分钟，客户端可在提交时指定正数秒，默认上限为 2 小时。上例为首次排查留出 75 分钟，每次查询最多等待 30 秒。首轮完成后的追问使用服务端默认时限。`send_message` 的工具描述和输入参数会显示当前配置。
+
 - `working` 表示尚未完成。继续用同一任务 ID 查询即可。等待超时不会取消任务。执行中可能返回工具类别、状态和次数。
+- `elapsed_seconds` 表示已执行秒数，`timeout_seconds` 表示本轮实际时限。到期自动取消，`cancel_reason` 为 `timeout`。客户端主动取消为 `client_request`，Agent 自行取消为 `agent`。
 - `completed`、`failed` 和 `canceled` 为终态。通过 `message` 取得答复。若有 `permission_denied` 或 `file_warnings`，请核查实际交付物。
 - 同一次提交重试使用相同的 `request_id` 和参数。每次追问都产生新任务，只需传回 `context_id`。会话可恢复的条件和保留期限见[运行说明](docs/operations.md)。
 - 默认拒绝发给桥接器的工具审批请求。`--yolo` 对所有调用方自动选择单次允许，保留 Agent 原生沙箱。请仅向可信客户端开放。

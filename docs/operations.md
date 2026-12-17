@@ -9,7 +9,11 @@
 | `working` | 继续查询。Agent 发布工具事件时，`message` 可见工具调用次数、类别和最近状态。没有事件时可能为空 |
 | `completed` | 读取 `message` 和可选的 `files`。有 `permission_denied` 或 `file_warnings` 时核对交付物 |
 | `failed` | 检查 `message`、提供方登录和配置。执行中断不代表已发生的操作会回滚 |
-| `canceled` | 取消或任务超时。桥接器会尝试停止工作进程。外部系统中已发起的操作可能继续运行 |
+| `canceled` | 检查 `cancel_reason` 和 `message`。`timeout` 表示执行超时，`client_request` 表示调用方取消，`agent` 表示 Agent 自行取消。已发起的外部操作可能继续运行 |
+
+**执行时限**　`send_message` 的工具描述和参数定义会公布当前默认值和上限。`get_agent_card` 的 Markdown 和结构化结果也提供这些信息，字段分别为 `limits.default_task_timeout_seconds` 和 `limits.max_task_timeout_seconds`。例如，预计排查需要一小时，可以用 `send_message(message="分析现场日志", timeout_seconds=4500)` 预留 15 分钟余量。超出上限或非正数会在提交前被拒绝。
+
+每轮独立计时。服务端接受任务后开始计时，包含 ACP 启动和会话初始化。进度更新、重试和轮询均不会重置截止时间。即使客户端不再查询，到期后服务端也会自动取消并尝试停止工作进程。`get_task(wait_seconds=30)` 只控制本次查询等待多久。任务快照包含 `elapsed_seconds` 和本轮生效的 `timeout_seconds`，终态后耗时和取消原因保持不变。
 
 **重试**　如果输入尚未上传或会话忙碌，桥接器会在创建任务前拒绝提交。条件满足后可带原 `request_id` 重试。成功提交后，相同 `request_id` 和相同参数返回最初的提交响应。结果用 `get_task` 获取。不同参数复用同一 ID 会被拒绝。传递未声明的工具参数会报错，追问应使用 `context_id`。保留期包括整个执行时间和结束后的 `--request-ttl`。任务和重试记录都在内存中。服务重启后无法按原任务 ID 查询，也不能靠旧请求 ID 去重。对于有副作用的工作，先核实实际执行情况。
 
@@ -24,8 +28,11 @@
 | `--max-concurrent` | 8 | 单实例同时提交和执行的任务总数上限。上传另有同样大小的并发限制 |
 | `--rate-limit` | 60 | 每分钟新提交次数，重试命中缓存不计数 |
 | `--request-timeout` | 30 | ACP 初始化、创建或恢复会话、设置模式合计的超时秒数 |
-| `--task-timeout` | 600 | 整轮超时后尝试取消。也限制单次上传耗时 |
+| `--task-timeout` | 1800 | 未指定 `timeout_seconds` 时每轮的执行时限，单位为秒。须为正数且不超过 `--max-task-timeout` |
+| `--max-task-timeout` | 7200 | `send_message` 可指定的最大执行秒数。若启动时需要更长的默认时限，请一起提高该值 |
 | `--request-ttl` | 3600 | 终态结果、重试记录与空闲会话的保留秒数。单实例最多保留 1024 个任务和 10000 条重试记录 |
+
+单次 HTTP 文件上传的超时为 600 秒，独立于任务执行时限。`--request-timeout` 仍单独限制 ACP 初始化。若初始化先超时，任务状态为 `failed`，`message` 会说明初始化超时。
 
 ## 权限模式
 
