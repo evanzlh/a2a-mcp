@@ -1,5 +1,10 @@
 # 版本记录
 
+## 1.2.0 · 2026-12-17
+
+- `get_task` 在执行中可返回 `progress.text` 和 `progress.updated_at`，展示 Worker 最近一次文字汇报或当前 ACP 计划步骤。保留原有工具活动摘要、长轮询和超时行为。
+- 每轮 ACP 请求增加独立的汇报引导文本块。桥接器识别并移除答复中的 `[progress] ` 汇报行，仅保留最新一条进度。详见[任务进度](docs/operations.md#任务进度)。
+
 ## 1.1.0 · 2026-12-17
 
 - 默认任务执行时限由 600 秒改为 1800 秒。`send_message` 支持按轮指定 `timeout_seconds`，默认上限为 7200 秒，可用 `--max-task-timeout` 调整。工具描述、输入参数和 `get_agent_card` 公布当前配置。

@@ -39,3 +39,15 @@ a2a-mcp --acp /opt/bin/my-agent --port 8011 --cwd ./project \
 ```
 
 程序应支持 ACP v1 初始化、创建会话、文本提示及助手文本更新，标准输出只写协议帧。需要工具进度时发送 ACP 工具事件。需要回收或重启后续聊时，提供可持久化的 `session/resume` 或 `session/load`。桥接器不实现供 Agent 反向调用的终端或文件系统，也不代理交互式登录。无账号示例见 [demo_agent.py](../examples/demo_agent.py)。
+
+### 让 Worker 汇报进度
+
+`session/prompt` 的第一个文本块保留原始任务和按需追加的文件指令，第二个文本块引导 Worker 在长任务的重要节点汇报。自定义 ACP 程序应将两个文本块交给模型。也可以自行通过 `agent_message_chunk` 发送独立的汇报行。
+
+```text
+[progress] 已核对 12 个实例，正在比较异常节点的日志。
+```
+
+保留行首的 `[progress] ` 前缀和空格，并以换行结束。标记和正文可以跨多个分片。桥接器在收到换行、消息 ID 切换或本轮结束时处理整行，去掉非空汇报行，保留普通答复、行内示例和 Markdown 围栏代码块。请分开输出最终答复，勿仅发送进度。要在执行期间及时展示汇报，须在后续长操作前发出换行。
+
+ACP v1 的 `plan` 事件也可以提供 `status=in_progress` 的步骤。客户端响应格式和优先级见[任务进度](operations.md#任务进度)。
