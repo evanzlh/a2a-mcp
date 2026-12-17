@@ -253,12 +253,15 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
     @server.tool(
         description=(
             "Get task status or wait for completion, failure or cancellation. "
-            "For interactive tasks, prefer waits of 30 seconds or less to check for user input "
-            "and report progress. A wait timeout does not cancel the task. Repeat while working. "
+            "A wait timeout does not cancel the task. Repeat while working. "
+            "Prefer waits of 30 seconds or less when checking for user input. "
             "Compare elapsed_seconds with timeout_seconds. If canceled, check cancel_reason. "
             "While working, message may summarize tool activity. Optional progress.text is "
             "the latest worker update or active plan step, with progress.updated_at in UTC. "
             "Updates are provisional and do not end the wait. "
+            "For interactive tasks, briefly relay new, substantive updates from progress.text "
+            "to the user before polling again. Avoid repeating unchanged updates or reporting "
+            "routine tool activity. "
             "permission_denied=true means at least one tool request was denied."
         ),
         annotations=ToolAnnotations(read_only_hint=True),

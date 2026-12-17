@@ -79,7 +79,11 @@ async def test_concurrent_progress_through_mcp(tmp_path, mode, monkeypatch):
         Client(base + "/mcp", mode=mode) as client,
     ):
         tools = {t.name: t for t in (await client.list_tools()).tools}
-        assert "progress.text" in tools["get_task"].description
+        description = tools["get_task"].description
+        assert "For interactive tasks, briefly relay new, substantive" in description
+        assert "progress.text to the user before polling again" in description
+        assert "unchanged updates" in description and "routine tool activity" in description
+        assert "provisional" in description
         report = await call(client, "send_message", message="milestone")
         plan = await call(client, "send_message", message="plan-only")
         assert "progress" not in report and "progress" not in plan
