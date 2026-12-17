@@ -42,7 +42,9 @@ a2a-mcp --acp /opt/bin/my-agent --port 8011 --cwd ./project \
 
 ### 让 Worker 汇报进度
 
-`session/prompt` 的第一个文本块保留原始任务和按需追加的文件指令，第二个文本块引导 Worker 在长任务的重要节点汇报。自定义 ACP 程序应将两个文本块交给模型。也可以自行通过 `agent_message_chunk` 发送独立的汇报行。
+`session/prompt` 的第一个文本块保留原始任务和按需追加的文件指令。第二个文本块包含通用协作和进度提示，引导 Worker 遵守委派范围、按需调查、对信息查询默认只读，并在长任务的重要节点汇报。它随每轮提示发送，不会替换 Worker 的系统指令。`--instructions` 指定的委派指南仅通过 `get_agent_card` 提供给调用方。
+
+自定义 ACP 程序应将两个文本块交给模型。也可以自行通过 `agent_message_chunk` 发送独立的汇报行。
 
 ```text
 [progress] 已核对 12 个实例，正在比较异常节点的日志。

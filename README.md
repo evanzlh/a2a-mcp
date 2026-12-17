@@ -57,6 +57,8 @@ a2a-mcp codex --port 8011 --name Reviewer \
 
 `get_agent_card` 和 `send_message` 的工具描述包含名称与能力摘要。客户端如采用延迟加载，可仅预加载 `get_agent_card`。完整 Markdown 在调用该工具后才返回。只在 `--instructions` 中放置允许调用方读取的内容。
 
+委派时请说明目标、相关背景、约束和预期结果，保留用户要求的范围。服务端会提醒 Worker 按需调查，信息查询默认只读，避免额外改动和交付物。这些提示不会改变 [Worker 的实际权限](docs/operations.md#权限模式)。
+
 | 工具 | 用途 |
 | --- | --- |
 | `get_agent_card()` | 获取名称、说明、任务时限 `limits` 和可选的委派指南 |
@@ -74,6 +76,7 @@ send_message(message="整理根因和复现步骤", context_id="<原会话 ID>",
 **任务时限和轮询等待相互独立。** 默认每轮最多执行 30 分钟，客户端可在提交时指定正数秒，默认上限为 2 小时。上例为首次排查留出 75 分钟，每次查询最多等待 30 秒。首轮完成后的追问使用服务端默认时限。`send_message` 的工具描述和输入参数会显示当前配置。
 
 - `working` 表示尚未完成。继续用同一任务 ID 查询即可。等待超时不会取消任务。`message` 可包含工具类别、状态和次数。
+- 交互式任务建议每次等 10–30 秒，便于处理用户补充和汇报进度。无人值守任务可以等待更久，单次最多 300 秒。需要即时快照时用 `wait_seconds=0`。
 - 长任务可通过 `progress.text` 读取 [Worker 最新汇报](docs/operations.md#任务进度)或正在执行的计划步骤，`progress.updated_at` 为 UTC 更新时间。进度变化不会提前结束长轮询。没有汇报或计划时会省略 `progress`。
 - `elapsed_seconds` 表示已执行秒数，`timeout_seconds` 表示本轮实际时限。到期自动取消，`cancel_reason` 为 `timeout`。客户端主动取消为 `client_request`，Agent 自行取消为 `agent`。
 - `completed`、`failed` 和 `canceled` 为终态。通过 `message` 取得答复。若有 `permission_denied` 或 `file_warnings`，请核查实际交付物。
