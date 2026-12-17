@@ -1,8 +1,8 @@
 """Checkpoint isolation, expiry and failure handling with an independent ACP process."""
 
-import asyncio
 import sqlite3
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from conftest import backend, worker
@@ -54,11 +54,17 @@ async def test_restart_isolation(cfg, tmp_path):
         assert answer["context_id"] == ctx and answer["message"] == "2 unspecified continued"
 
 
-async def test_expiry_across_restart(cfg):
+async def test_expiry_across_restart(cfg, monkeypatch):
+    # The database stores wall time, whereas asyncio.sleep uses a monotonic clock.
+    now = 1_700_000_000.0
+    monkeypatch.setattr("a2a_mcp.sessions.time", SimpleNamespace(time=lambda: now))
     cfg = replace(cfg, request_ttl=1)
     async with backend(cfg) as bridge:
         ctx = (await completed(bridge, "one"))["context_id"]
-    await asyncio.sleep(1.05)
+    now += 0.75
+    async with backend(cfg) as restarted:
+        assert restarted.backend.store.lookup(ctx) == "local-session"
+    now += 0.25
     async with backend(cfg) as restarted:
         with pytest.raises(BridgeError, match="expired"):
             await restarted.send("no", ctx)
