@@ -15,6 +15,7 @@ from .local import AcpAgent
 
 DEFAULT_TASK_TIMEOUT = 1800
 DEFAULT_MAX_TASK_TIMEOUT = 7200
+FileMode = Literal["off", "http", "shared"]
 
 
 def check_url(url: str, *, query: bool = False) -> None:
@@ -62,7 +63,7 @@ class Settings:
     task_timeout: float = DEFAULT_TASK_TIMEOUT
     max_task_timeout: float = DEFAULT_MAX_TASK_TIMEOUT
     request_ttl: int = 3600
-    file_mode: Literal["off", "http", "shared"] = "off"
+    file_mode: FileMode = "off"
     file_dir: Path | None = None
     file_ttl: int = 86400
     max_file_size: int = 500 * 1024**2
@@ -103,7 +104,9 @@ class Settings:
                 raise ValueError("--system-prompt must contain non-empty text without NUL bytes")
             identity.append([self.system_prompt, self.system_prompt_strict])
         elif self.system_prompt_strict:
-            raise ValueError("--system-prompt-strict requires --system-prompt FILE")
+            raise ValueError(
+                "--system-prompt-strict requires --system-prompt FILE or a Worker prompt in TOML"
+            )
         digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         object.__setattr__(self, "namespace", digest[:32])
         if not (0 < self.port <= 65535):

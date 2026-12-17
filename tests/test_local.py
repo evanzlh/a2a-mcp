@@ -115,19 +115,31 @@ async def test_managed_cli(kind, tmp_path, monkeypatch, unused_tcp_port):
     cli = os.environ.get("BRIDGE_UNDER_TEST", str(Path(sys.executable).with_name("a2a-mcp")))
     base = f"http://127.0.0.1:{unused_tcp_port}/mcp"
     context = None
-    # Two separate OS processes with a disk checkpoint between them.
-    for n in (1, 2):
+    # Switch from CLI flags to the equivalent TOML after the disk checkpoint.
+    config = tmp_path / "worker.toml"
+    config.write_text(f"""[agent]
+type = "{kind}"
+acp_mode = "review"
+permission_mode = "yolo"
+args = ["--literal", "one argument"]
+[server]
+port = {unused_tcp_port}
+""")
+    flags = [
+        kind,
+        "--port",
+        str(unused_tcp_port),
+        "--acp-mode",
+        "review",
+        "--yolo",
+        "--",
+        "--literal",
+        "one argument",
+    ]
+    for n, options in enumerate([flags, ["--config", str(config)]], start=1):
         proc = await asyncio.create_subprocess_exec(
             cli,
-            kind,
-            "--port",
-            str(unused_tcp_port),
-            "--acp-mode",
-            "review",
-            "--yolo",
-            "--",
-            "--literal",
-            "one argument",
+            *options,
             cwd=tmp_path,
             stderr=asyncio.subprocess.PIPE,
         )

@@ -16,9 +16,16 @@ from typing import get_args
 import uvicorn
 
 from . import __version__
-from .config import DEFAULT_MAX_TASK_TIMEOUT, DEFAULT_TASK_TIMEOUT, Settings, default_state_dir
+from .config import (
+    DEFAULT_MAX_TASK_TIMEOUT,
+    DEFAULT_TASK_TIMEOUT,
+    FileMode,
+    Settings,
+    default_state_dir,
+)
 from .local import PRESETS, AcpAgent, PermissionMode
 from .server import application
+from .toml_config import load_config
 from .tunnel import TunnelError, supervise
 
 
@@ -45,22 +52,26 @@ def read_instructions(value: str) -> str:
     return text
 
 
-def parse_args(argv: list[str] | None = None) -> Settings:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="a2a-mcp",
         description="Serve one ACP stdio agent over Streamable HTTP MCP at /mcp.",
-        usage="%(prog)s (AGENT | --acp COMMAND) [options] [-- AGENT_OPTIONS...]",
+        usage="%(prog)s [--config FILE] [AGENT | --acp COMMAND] [options] [-- AGENT_OPTIONS...]",
+        argument_default=argparse.SUPPRESS,
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   a2a-mcp codex --port 8011 --cwd ./project
+  a2a-mcp --config ./worker.toml
+  a2a-mcp --config ./worker.toml --port 8012
   a2a-mcp codex --port 8011 --ssh-reverse user@server --ssh-remote-port 18011
   a2a-mcp codex --description "Review code" --instructions ./AGENT.md --system-prompt ./WORKER.md
   a2a-mcp claude --acp-mode default
   a2a-mcp dsh --port 8013
   a2a-mcp --acp agy --port 8012 -- acp
 
-Pass extra ACP executable arguments after --. Set MCP_AUTH_TOKEN for inbound access.
+Choose a preset or --acp, or specify agent.type or agent.command in TOML.
+Pass extra ACP arguments after -- to replace agent.args. Set MCP_AUTH_TOKEN for inbound access.
 Presets select a command only. Install the corresponding ACP executable first.
 """
         + "\n".join(
@@ -68,8 +79,17 @@ Presets select a command only. Install the corresponding ACP executable first.
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("agent", nargs="?", choices=tuple(PRESETS), help="ACP command preset")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        help="Read a Worker TOML file. Explicit CLI options take precedence. Relative paths "
+        "in TOML use the file's directory.",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "agent", nargs="?", default=None, choices=tuple(PRESETS), help="ACP command preset"
+    )
     source.add_argument(
         "--acp",
         metavar="COMMAND",
@@ -90,7 +110,7 @@ Presets select a command only. Install the corresponding ACP executable first.
     )
     local.add_argument(
         "--system-prompt-strict",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Require native ACP systemPrompt support. Fail before sending the task if absent.",
     )
     permissions = local.add_mutually_exclusive_group()
@@ -110,11 +130,10 @@ Presets select a command only. Install the corresponding ACP executable first.
     parser.add_argument(
         "--state-dir",
         type=Path,
-        default=default_state_dir(),
         help="Private session and default file storage root",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--host", help="Bind address (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, help="Listener port (default 9000)")
     parser.add_argument("--public-url", help="Public HTTP(S) base URL, without /mcp")
     ssh = parser.add_argument_group("optional SSH reverse tunnel")
     ssh.add_argument(
@@ -136,32 +155,29 @@ Presets select a command only. Install the corresponding ACP executable first.
         metavar="FILE",
         help="UTF-8 Markdown for callers, read at startup and disclosed only by get_agent_card",
     )
-    parser.add_argument("--max-concurrent", type=int, default=8)
-    parser.add_argument("--rate-limit", type=int, default=60, help="New submissions per minute")
+    parser.add_argument("--max-concurrent", type=int)
+    parser.add_argument("--rate-limit", type=int, help="New submissions per minute")
     parser.add_argument(
-        "--request-timeout", type=float, default=30, help="ACP initialization timeout in seconds"
+        "--request-timeout", type=float, help="ACP initialization timeout in seconds"
     )
     parser.add_argument(
         "--task-timeout",
         type=float,
-        default=DEFAULT_TASK_TIMEOUT,
-        help="Default task execution limit in seconds before cancellation (default %(default)s)",
+        help=f"Execution limit in seconds before cancellation (default {DEFAULT_TASK_TIMEOUT})",
     )
     parser.add_argument(
         "--max-task-timeout",
         type=float,
-        default=DEFAULT_MAX_TASK_TIMEOUT,
-        help="Maximum timeout_seconds accepted by send_message (default %(default)s)",
+        help=f"Maximum timeout_seconds for send_message (default {DEFAULT_MAX_TASK_TIMEOUT})",
     )
     parser.add_argument(
         "--request-ttl",
         type=int,
-        default=3600,
         help="Retention in seconds for results, retries and idle sessions",
     )
     files = parser.add_argument_group("optional file exchange")
     mode = files.add_mutually_exclusive_group()
-    mode.add_argument("--file-mode", choices=["off", "http", "shared"], default="off")
+    mode.add_argument("--file-mode", choices=get_args(FileMode))
     mode.add_argument(
         "--enable-files",
         dest="file_mode",
@@ -172,36 +188,65 @@ Presets select a command only. Install the corresponding ACP executable first.
     files.add_argument(
         "--file-dir", type=Path, help="Private storage root (required in shared mode)"
     )
-    files.add_argument("--file-ttl", type=int, default=86400, help="File lifetime in seconds")
-    # Leave omitted limits to Settings so CLI and embedded servers agree.
+    files.add_argument("--file-ttl", type=int, help="File lifetime in seconds")
     files.add_argument(
         "--max-file-size",
         type=byte_count,
-        default=argparse.SUPPRESS,
         help="Maximum size per file (default 500MB)",
     )
     files.add_argument(
         "--storage-limit",
         type=byte_count,
-        default=argparse.SUPPRESS,
         help="Total managed storage per instance (default 2GB)",
     )
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> Settings:
+    parser = _parser()
     values = sys.argv[1:] if argv is None else argv
     separator = values.index("--") if "--" in values else len(values)
-    args = vars(parser.parse_args(values[:separator]))
+    cli = vars(parser.parse_args(values[:separator]))
+    path = cli.pop("config", None)
     try:
+        args = load_config(path) if path is not None else {}
+        # An omitted positional needs an explicit None default for argparse choices.
+        if cli.get("agent") is None:
+            cli.pop("agent", None)
+        if "agent" in cli or "acp" in cli:
+            args.pop("agent", None)
+            args.pop("acp", None)
+        args.update(cli)
+        if not (args.get("agent") or args.get("acp")):
+            parser.error(
+                "Specify AGENT or --acp COMMAND, or set agent.type or agent.command in TOML"
+            )
+        # Read references only after merging so a CLI override replaces either source.
+        for field in ("instructions", "system_prompt"):
+            filename = args.pop(f"{field}_file", None)
+            if filename is not None and field not in args:
+                args[field] = read_instructions(str(filename))
+        for field in ("max_file_size", "storage_limit"):
+            if isinstance(args.get(field), str):
+                try:
+                    args[field] = byte_count(args[field])
+                except argparse.ArgumentTypeError as exc:
+                    raise ValueError(f"{path}: files.{field}: {exc}") from None
+        extra = args.pop("args", [])
+        if separator < len(values):
+            extra = values[separator + 1 :]
         agent = AcpAgent.resolve(
-            args.pop("agent"),
-            args.pop("acp"),
-            values[separator + 1 :],
-            args.pop("cwd"),
-            args.pop("name"),
-            args.pop("permission_mode") or "default",
-            args.pop("acp_mode"),
-            args["state_dir"],
+            args.pop("agent", None),
+            args.pop("acp", None),
+            extra,
+            args.pop("cwd", None),
+            args.pop("name", None),
+            args.pop("permission_mode", "default"),
+            args.pop("acp_mode", None),
+            args.setdefault("state_dir", default_state_dir()),
         )
         return Settings(agent=agent, mcp_token=os.getenv("MCP_AUTH_TOKEN"), **args)
-    except ValueError as exc:
+    except (ValueError, OSError, RuntimeError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
 
 
