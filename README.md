@@ -26,6 +26,33 @@ a2a-mcp codex --port 8011 --cwd ./ --description "只读审查本项目" --acp-m
 uv run --locked python examples/smoke.py
 ```
 
+## 用一个 TOML 文件启动 Worker
+
+经常使用同一个 Worker 时，可以把启动参数、公开指南和系统提示词一起保存在 `worker.toml`。
+
+```toml
+[agent]
+type = "codex"
+cwd = "."
+system_prompt = "只读审查指定的变更，说明触发条件并标注文件位置。"
+
+[card]
+name = "Code Reviewer"
+description = "检查代码变更中的行为回归。"
+instructions = "请提供提交、分支或文件路径，并说明预期行为。"
+
+[server]
+port = 8011
+```
+
+```bash
+a2a-mcp --config worker.toml
+# 临时改用其他端口
+a2a-mcp --config worker.toml --port 8012
+```
+
+命令行显式参数优先。TOML 中的相对路径以配置文件所在目录为准。也可以直接使用仓库中的[完整示例](examples/worker.toml)，或用 `instructions_file` 和 `system_prompt_file` 引用 Markdown。详见[配置说明和字段表](docs/configuration.md)。
+
 ## 选择 Agent
 
 每个预设只负责启动一个 ACP 程序。请在提供方安装对应程序并配置账号，启动时会检查可执行文件。首次委派才会发起协议握手。
