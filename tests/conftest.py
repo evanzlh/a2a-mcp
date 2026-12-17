@@ -74,6 +74,7 @@ def loopback_only(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("TEST_ACP_VARIANT", raising=False)
+    monkeypatch.delenv("TEST_ACP_PROMPT_SUPPORT", raising=False)
     # MCP's HTTP client otherwise inherits proxy routing even on some loopback setups.
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         monkeypatch.delenv(key, raising=False)

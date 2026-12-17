@@ -91,6 +91,28 @@ async def test_dsh_direct_acp(tmp_path, local_model, options, monkeypatch):
     assert all("danger-full-access" not in policy for policy in policies)
 
 
+async def test_dsh_prompt_fallback_and_strict_mode(tmp_path, local_model):
+    requests, _ = local_model
+    marker = "worker-policy-97d8"
+    path = tmp_path / "worker.md"
+    path.write_text(marker)
+    args = ["dsh", "--cwd", str(tmp_path), "--system-prompt", str(path)]
+    async with backend(parse_args(args)) as bridge:
+        context = None
+        for prompt in ("first", "second"):
+            task = await bridge.send(prompt, context)
+            result = await bridge.get(task["task_id"], 20)
+            assert result["status"] == "completed", result
+            assert result["system_prompt_delivery"] == "user_message"
+            assert str(requests[-1][-1]).count(marker) == 1
+            context = result["context_id"]
+    async with backend(parse_args([*args, "--system-prompt-strict"])) as bridge:
+        task = await bridge.send("must not reach the model")
+        result = await bridge.get(task["task_id"], 20)
+        assert result["status"] == "failed" and "systemPrompt" in result["message"]
+    assert len(requests) == 2
+
+
 async def test_dsh_recover_evicted_session_and_restart(tmp_path, local_model):
     requests, _ = local_model
     args = ["dsh", "--cwd", str(tmp_path), "--max-concurrent", "1"]

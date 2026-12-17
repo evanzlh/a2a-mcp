@@ -59,6 +59,7 @@ class _AgentStdio(MessageSender):
 
 Status = Literal["working", "completed", "failed", "canceled"]
 CancelReason = Literal["timeout", "client_request", "agent"]
+PromptDelivery = Literal["acp_append", "user_message"]
 
 
 @dataclass
@@ -78,6 +79,7 @@ class Turn:
     denied: bool = False
     checkpointed: bool = False
     session_warning: str = ""
+    system_prompt_delivery: PromptDelivery | None = None
     expires: float = float("inf")
 
     def finish(self, state: Status, message: str, ttl: int) -> None:
@@ -122,6 +124,8 @@ class Turn:
             result["permission_denied"] = True
         if self.session_warning:
             result["session_warning"] = self.session_warning
+        if self.system_prompt_delivery:
+            result["system_prompt_delivery"] = self.system_prompt_delivery
         return result
 
 
@@ -193,7 +197,21 @@ class _Session:
                 self.kinds.pop(update.tool_call_id, None)
             self.turn.message = f"Tools started: {self.tools}. Latest: {kind} ({status})."
 
-    async def _prompt(self, conn: ClientSideConnection) -> None:
+    def _system_prompt(self, sessions: schema.SessionCapabilities) -> schema.SystemPrompt | None:
+        cfg = self.owner.cfg
+        if cfg.system_prompt is None:
+            return None
+        if sessions.system_prompt is not None:
+            return schema.SystemPrompt(
+                mode="append", content=[schema.TextContentBlock(text=cfg.system_prompt)]
+            )
+        if cfg.system_prompt_strict:
+            error = "Worker does not advertise ACP systemPrompt. Strict mode blocked the task."
+            log.error(error)
+            raise BridgeError(error)
+        return None
+
+    async def _prompt(self, conn: ClientSideConnection, guidance: str) -> None:
         assert self.session_id is not None
         self.tools = 0
         self.kinds.clear()
@@ -203,7 +221,7 @@ class _Session:
                 session_id=self.session_id,
                 prompt=[
                     schema.TextContentBlock(text=self.turn.prompt),
-                    schema.TextContentBlock(text=WORKER_GUIDANCE),
+                    schema.TextContentBlock(text=guidance),
                 ],
             )
         except asyncio.CancelledError:
@@ -271,18 +289,29 @@ class _Session:
                     caps = init.agent_capabilities or schema.AgentCapabilities()
                     sessions = caps.session_capabilities or schema.SessionCapabilities()
                     self.can_restore = bool(sessions.resume is not None or caps.load_session)
+                    native_prompt = self._system_prompt(sessions)
                     if saved:
                         failure = "Could not restore the ACP context. Start a new task."
-                        if sessions.resume is not None:
-                            await conn.resume_session(session_id=saved, cwd=cwd, mcp_servers=[])
-                        elif caps.load_session:
-                            # History replay occurs before _prompt enables session updates.
-                            await conn.load_session(session_id=saved, cwd=cwd, mcp_servers=[])
-                        else:
+                        if not self.can_restore:
                             return
+                    # Never retry a failed session request at a weaker instruction level.
+                    if native_prompt is not None:
+                        failure = "Could not open the ACP session with the requested system prompt."
+                    if saved:
+                        # History replay occurs before _prompt enables session updates.
+                        restore = (
+                            conn.resume_session
+                            if sessions.resume is not None
+                            else conn.load_session
+                        )
+                        await restore(
+                            session_id=saved, cwd=cwd, mcp_servers=[], system_prompt=native_prompt
+                        )
                         self.session_id = saved
                     else:
-                        session = await conn.new_session(cwd=cwd, mcp_servers=[])
+                        session = await conn.new_session(
+                            cwd=cwd, mcp_servers=[], system_prompt=native_prompt
+                        )
                         self.session_id = session.session_id
                     if sessions.close is not None:
                         stack.push_async_callback(_close_session, conn, self.session_id)
@@ -291,10 +320,25 @@ class _Session:
                         await conn.set_session_mode(session_id=self.session_id, mode_id=agent.mode)
                 if saved:
                     self.owner.store.consume(self.turn.context_id, saved)
+                delivery: PromptDelivery | None = None
+                guidance = WORKER_GUIDANCE
+                if native_prompt is not None:
+                    delivery = "acp_append"
+                    log.info("Worker system prompt delivered via ACP systemPrompt (append).")
+                elif self.owner.cfg.system_prompt is not None:
+                    delivery = "user_message"
+                    guidance = (
+                        "\n\nWorker instructions:\n" + self.owner.cfg.system_prompt + guidance
+                    )
+                    log.warning(
+                        "Worker does not advertise ACP systemPrompt. Falling back to user-message "
+                        "instructions on every turn. Use --system-prompt-strict to forbid fallback."
+                    )
                 failure = "ACP prompt failed or the agent disconnected."
                 while True:
                     self.ready.clear()
-                    await self._prompt(conn)
+                    self.turn.system_prompt_delivery = delivery
+                    await self._prompt(conn, guidance)
                     await self.ready.wait()
         except BridgeError as exc:
             failure = str(exc)

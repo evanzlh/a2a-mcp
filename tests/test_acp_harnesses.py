@@ -383,6 +383,8 @@ async def session_args(agent, tmp_path, work, url, monkeypatch):
 async def test_harness_history_after_eviction(tmp_path, monkeypatch, agent):
     turns = ("ctx-first-738", "ctx-second-346", "unrelated-421", "follow-234")
     history = []
+    prompt_marker = "worker-policy-97d8"
+    prompt_roles = []
 
     async def model(request):
         if request.method == "GET":
@@ -395,6 +397,11 @@ async def test_harness_history_after_eviction(tmp_path, monkeypatch, agent):
         body = await request.json()
         history.append({tag for tag in turns if tag in json.dumps(body)})
         if agent == "codex-acp":
+            # Codex also sends auxiliary requests without the main session's tools.
+            if any(t.get("name") == "exec_command" for t in body.get("tools", [])):
+                prompt_roles.append(
+                    [i.get("role") for i in body["input"] if prompt_marker in str(i)]
+                )
             return codex(body, True)
         if agent == "claude-agent-acp":
             return claude(body, True)
@@ -404,9 +411,12 @@ async def test_harness_history_after_eviction(tmp_path, monkeypatch, agent):
     work.mkdir()
     stub = Starlette(routes=[Route("/{path:path}", model, methods=["GET", "POST"])])
     async with serve(stub) as url, session_args(agent, tmp_path, work, url, monkeypatch) as args:
-        cfg = parse_args(
-            [PRESET.get(agent, agent), "--cwd", str(work), "--max-concurrent", "1", "--", *args]
-        )
+        flags = [PRESET.get(agent, agent), "--cwd", str(work), "--max-concurrent", "1"]
+        if agent == "codex-acp":
+            path = tmp_path / "worker.md"
+            path.write_text(prompt_marker)
+            flags += ["--system-prompt", str(path), "--system-prompt-strict"]
+        cfg = parse_args([*flags, "--", *args])
         async with backend(cfg) as bridge:
             context = None
             for i, prompt in enumerate(turns):
@@ -427,3 +437,7 @@ async def test_harness_history_after_eviction(tmp_path, monkeypatch, agent):
             assert result["context_id"] == context
             assert {turns[0], turns[1], turns[3]} in history, history
             assert all(turns[2] not in h for h in history)
+            if agent == "codex-acp":
+                assert result["system_prompt_delivery"] == "acp_append"
+                assert len(prompt_roles) >= 5
+                assert all(roles == ["developer"] for roles in prompt_roles), prompt_roles

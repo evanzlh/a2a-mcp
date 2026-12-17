@@ -55,7 +55,7 @@ def parse_args(argv: list[str] | None = None) -> Settings:
         epilog="""Examples:
   a2a-mcp codex --port 8011 --cwd ./project
   a2a-mcp codex --port 8011 --ssh-reverse user@server --ssh-remote-port 18011
-  a2a-mcp codex --description "Review code" --instructions ./AGENT.md
+  a2a-mcp codex --description "Review code" --instructions ./AGENT.md --system-prompt ./WORKER.md
   a2a-mcp claude --acp-mode default
   a2a-mcp dsh --port 8013
   a2a-mcp --acp agy --port 8012 -- acp
@@ -81,6 +81,18 @@ Presets select a command only. Install the corresponding ACP executable first.
         "--cwd", type=Path, help="Agent working directory (default: current directory)"
     )
     local.add_argument("--name", help="Agent Card name (default: product and directory)")
+    local.add_argument(
+        "--system-prompt",
+        type=read_instructions,
+        metavar="FILE",
+        help="Worker instructions from a UTF-8 file. Prefer ACP systemPrompt append. "
+        "If unsupported, include them as user text on every turn.",
+    )
+    local.add_argument(
+        "--system-prompt-strict",
+        action="store_true",
+        help="Require native ACP systemPrompt support. Fail before sending the task if absent.",
+    )
     permissions = local.add_mutually_exclusive_group()
     permissions.add_argument(
         "--permission-mode",
@@ -262,6 +274,8 @@ async def run(cfg: Settings) -> None:
 def main() -> None:
     cfg = parse_args()
     logging.basicConfig(level=logging.WARNING)
+    if cfg.system_prompt is not None:
+        logging.getLogger("a2a_mcp.acp_backend").setLevel(logging.INFO)
     try:
         asyncio.run(run(cfg))
     except KeyboardInterrupt:

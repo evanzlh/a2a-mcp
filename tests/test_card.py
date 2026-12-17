@@ -56,14 +56,15 @@ async def test_guide_is_opt_in(tmp_path, monkeypatch, mode):
         }
 
 
+@pytest.mark.parametrize("option", ["--instructions", "--system-prompt"])
 @pytest.mark.parametrize("data", [None, b"", b" \n\t", b"\xff", b"binary\0data", "directory"])
-def test_invalid_instructions_fail_at_startup(tmp_path, data, capsys):
+def test_invalid_instructions_fail_at_startup(tmp_path, data, capsys, option):
     path = tmp_path / "guide.md"
     if data == "directory":
         path.mkdir()
     elif data is not None:
         path.write_bytes(data)
     with pytest.raises(SystemExit) as exc:
-        parse_args(["--acp", sys.executable, "--instructions", str(path)])
+        parse_args(["--acp", sys.executable, option, str(path)])
     assert exc.value.code == 2
-    assert "--instructions" in capsys.readouterr().err
+    assert option in capsys.readouterr().err

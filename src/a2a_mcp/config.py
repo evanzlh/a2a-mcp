@@ -70,6 +70,8 @@ class Settings:
     instructions: str | None = field(default=None, repr=False)
     ssh_reverse: str | None = None
     ssh_remote_port: int | None = None
+    system_prompt: str | None = field(default=None, repr=False)
+    system_prompt_strict: bool = False
 
     def __post_init__(self) -> None:
         if self.public_url is not None:
@@ -85,7 +87,7 @@ class Settings:
             "OPENCLAW_STATE_DIR",
             "XDG_CONFIG_HOME",
         )
-        identity = [
+        identity: list[object] = [
             str(self.agent.cwd),
             self.agent.command,
             self.agent.env,
@@ -95,6 +97,13 @@ class Settings:
             self.mcp_token,
             [os.getenv(key) for key in homes],
         ]
+        # Keep existing namespaces intact for deployments without a worker prompt.
+        if self.system_prompt is not None:
+            if not self.system_prompt.strip() or "\x00" in self.system_prompt:
+                raise ValueError("--system-prompt must contain non-empty text without NUL bytes")
+            identity.append([self.system_prompt, self.system_prompt_strict])
+        elif self.system_prompt_strict:
+            raise ValueError("--system-prompt-strict requires --system-prompt FILE")
         digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         object.__setattr__(self, "namespace", digest[:32])
         if not (0 < self.port <= 65535):

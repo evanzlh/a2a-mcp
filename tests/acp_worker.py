@@ -143,12 +143,16 @@ def prompt(text):
 
 
 variant = os.environ.get("TEST_ACP_VARIANT")
+prompt_support = os.environ.get("TEST_ACP_PROMPT_SUPPORT")
 mode = "unspecified"
 turn = 0
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")
     params = request.get("params", {})
+    if prompt_support:
+        with Path("requests.jsonl").open("a", encoding="utf-8") as events:
+            print(json.dumps([method, params]), file=events)
     if method == "initialize":
         assert not os.getenv("MCP_AUTH_TOKEN") and not os.getenv("A2A_AUTH_TOKEN")
         assert sys.argv[1:] == ["--literal", "one argument"]
@@ -160,7 +164,12 @@ for line in sys.stdin:
             caps["loadSession"] = True
         if variant == "resume":
             caps["sessionCapabilities"] = {"resume": {}}
+        if prompt_support in ("native", "reject"):
+            caps.setdefault("sessionCapabilities", {})["systemPrompt"] = {}
         result = {"protocolVersion": 2 if variant == "v2" else 1, "agentCapabilities": caps}
+    elif prompt_support == "reject" and method in ("session/new", "session/load", "session/resume"):
+        write(id=request["id"], error={"code": -32602, "message": str(params["systemPrompt"])})
+        continue
     elif method == "session/new":
         assert Path(params["cwd"]) == Path.cwd()
         if variant == "auth":
