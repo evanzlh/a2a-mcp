@@ -174,7 +174,8 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         f"{summary}\nDelegate a task. See get_agent_card for details. "
         f"Omit context_id to start. Use the returned context_id for follow-ups. "
         "Use a unique request_id per submission and reuse it only on retry. "
-        f"{profile.limits.guidance} While working, call get_task with wait_seconds=30."
+        f"{profile.limits.guidance} While working, call get_task with wait_seconds=30 "
+        "for the latest progress and result."
     )
     if bridge.transfers:
         store = bridge.transfers.store
@@ -233,7 +234,9 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             "Get task status and results. Wait for completion, failure or cancellation. "
             "A wait timeout does not cancel the task. Repeat while working. "
             "Compare elapsed_seconds with timeout_seconds. If canceled, check cancel_reason. "
-            "message may summarize recent tool activity. "
+            "While working, message may summarize tool activity. Optional progress.text is "
+            "the latest worker update or active plan step, with progress.updated_at in UTC. "
+            "Updates are provisional and do not end the wait. "
             "permission_denied=true means at least one tool request was denied."
         ),
         annotations=ToolAnnotations(read_only_hint=True),

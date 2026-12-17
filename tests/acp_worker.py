@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SESSION = "local-session"
@@ -49,6 +50,26 @@ def prompt(text):
         status="in_progress",
         rawInput={"secret": PRIVATE},
     )
+    if text in ("milestone", "plan-only"):
+        update("agent_thought_chunk", content={"type": "text", "text": f"[progress] {PRIVATE}\n"})
+        entries = [
+            {"content": PRIVATE, "priority": "high", "status": "completed"},
+            {"content": "Inspecting logs", "priority": "medium", "status": "in_progress"},
+            {"content": PRIVATE, "priority": "low", "status": "pending"},
+        ]
+        update("plan", entries=entries)
+        if text == "milestone":
+            for chunk in ["[prog", "ress] Loaded\r", "\n[progress] 已发现", "三次重启\n"]:
+                update("agent_message_chunk", content={"type": "text", "text": chunk})
+            update("plan", entries=entries)
+        update("agent_message_chunk", content={"type": "text", "text": "Final "})
+        update("tool_call_update", toolCallId="op", status="completed", rawOutput=PRIVATE)
+        for _ in range(1000):
+            if Path("release").exists():
+                break
+            time.sleep(0.01)
+        update("agent_message_chunk", content={"type": "text", "text": "answer"})
+        return
     if text == "child":
         # A helper outlives the stdio peer unless the bridge owns its process group.
         subprocess.Popen(
@@ -61,7 +82,11 @@ def prompt(text):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    if text in ("child", "hold"):
+    if text == "hold-report":
+        update(
+            "agent_message_chunk", content={"type": "text", "text": "[progress] Checking logs\n"}
+        )
+    if text in ("child", "hold", "hold-report"):
         for line in sys.stdin:
             if json.loads(line).get("method") == "session/cancel":
                 Path("canceled").touch()
@@ -160,6 +185,7 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert params["sessionId"] == SESSION
+        assert "[progress] " in params["prompt"][1]["text"]
         turn += 1
         prompt(params["prompt"][0]["text"])
         reason = variant if variant in ("max_tokens", "refusal", "cancelled") else "end_turn"

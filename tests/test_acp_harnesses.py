@@ -41,6 +41,23 @@ def codex(body, result):
     """Responses API. Ignore auxiliary requests without the shell tool."""
     tools = [t.get("name") for t in body.get("tools", [])]
     if "exec_command" in tools and not result:
+        note = dict(id="msg_0", type="message", role="assistant", phase="commentary", content=[])
+        text = "[progress] Checking evidence\n"
+        events = [
+            dict(type="response.output_item.added", item=note, output_index=0),
+            dict(
+                type="response.output_text.delta",
+                item_id="msg_0",
+                output_index=0,
+                content_index=0,
+                delta=text,
+            ),
+            dict(
+                type="response.output_item.done",
+                output_index=0,
+                item=dict(note, content=[dict(type="output_text", text=text)]),
+            ),
+        ]
         item = dict(
             id="fc_0",
             call_id="call_0",
@@ -48,7 +65,6 @@ def codex(body, result):
             name="exec_command",
             arguments=json.dumps({"cmd": "cat evidence.txt", "login": False}),
         )
-        events = []
     else:
         item = dict(id="msg_1", type="message", role="assistant", content=[])
         events = [
@@ -66,7 +82,11 @@ def codex(body, result):
     return sse(
         dict(type="response.created", response=dict(id=rid, status="in_progress")),
         *events,
-        dict(type="response.output_item.done", output_index=0, item=item),
+        dict(
+            type="response.output_item.done",
+            output_index=int(item["type"] == "function_call"),
+            item=item,
+        ),
         dict(
             type="response.completed",
             response=dict(
@@ -257,10 +277,14 @@ async def test_harness_tool_roundtrip(tmp_path, monkeypatch, agent, yolo):
                     progress = await call(client, "get_task", task_id=task["task_id"])
                     assert "Tools started: 1." in progress["message"]
                     assert MARKER not in str(progress) and "sample.txt" not in str(progress)
+                    if agent == "codex-acp":
+                        assert "For long tasks, report" in str(evidence[0]["input"])
+                        assert progress["progress"]["text"] == "Checking evidence"
                 finally:
                     release.set()
                 final = await call(client, "get_task", task_id=task["task_id"], wait_seconds=15)
                 assert final["status"] == "completed" and "Verified" in final["message"], final
+                assert "[progress]" not in final["message"] and "progress" not in final
                 if agent == "claude-agent-acp":
                     output = work / "sample.txt"
                     assert final.get("permission_denied", False) == (not yolo)

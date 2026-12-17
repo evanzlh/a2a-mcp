@@ -40,7 +40,10 @@ async def local_model(tmp_path, monkeypatch):
         events = [
             ("message_start", dict(message=message)),
             ("content_block_start", dict(index=0, content_block=dict(type="text", text=""))),
-            ("content_block_delta", dict(index=0, delta=dict(type="text_delta", text="ok"))),
+            (
+                "content_block_delta",
+                dict(index=0, delta=dict(type="text_delta", text="[progress] Checking\nok")),
+            ),
             ("content_block_stop", dict(index=0)),
             (
                 "message_delta",
@@ -81,6 +84,7 @@ async def test_dsh_direct_acp(tmp_path, local_model, options, monkeypatch):
             assert result["status"] == "completed" and result["message"] == "ok", result
             context = result["context_id"]
     assert "acp-one" in str(requests[-1]) and "acp-two" in str(requests[-1])
+    assert "[progress] " in str(requests[-1])
     assert all("workspace-write" in policy for policy in policies)
     assert all("danger-full-access" not in policy for policy in policies)
 

@@ -7,7 +7,6 @@ import sqlite3
 import time
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
-from io import StringIO
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -20,10 +19,10 @@ from . import __version__
 from .acp_process import worker_stdio
 from .config import Settings
 from .limits import BridgeError, Result
+from .progress import PROGRESS_GUIDANCE, WorkerReply
 from .sessions import SessionStore
 
 log = logging.getLogger(__name__)
-_MAX_REPLY = 2 * 1024 * 1024
 _MAX_TASKS = 1024
 
 
@@ -68,6 +67,7 @@ class Turn:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     state: Status = "working"
     message: str = ""
+    reply: WorkerReply = field(default_factory=WorkerReply)
     accepts_files: bool = False
     denied: bool = False
     checkpointed: bool = False
@@ -80,6 +80,7 @@ class Turn:
         self.state, self.message = state, message
         self.finished_at = asyncio.get_running_loop().time()
         self.prompt = ""
+        self.reply.close()
         self.expires = time.monotonic() + ttl
         self.done.set()
 
@@ -107,6 +108,8 @@ class Turn:
             timeout_seconds=self.timeout_seconds,
             elapsed_seconds=round(end - self.started_at, 3),
         )
+        if self.reply.progress:
+            result["progress"] = self.reply.progress.copy()
         if self.cancel_reason:
             result["cancel_reason"] = self.cancel_reason
         if self.denied:
@@ -131,7 +134,6 @@ class _Session:
         self.session_id: str | None = None
         self.reader: asyncio.StreamReader | None = None
         self.ready = asyncio.Event()
-        self.text = StringIO()
         self.tools = 0
         self.kinds: dict[str, str] = {}
         self.prompting = False
@@ -168,9 +170,11 @@ class _Session:
         if not self.prompting or self.turn.done.is_set() or session_id != self.session_id:
             return
         if isinstance(update, schema.AgentMessageChunk):
-            remaining = _MAX_REPLY + 1 - self.text.tell()
-            if remaining > 0 and isinstance(update.content, schema.TextContentBlock):
-                self.text.write(update.content.text[:remaining])
+            if isinstance(update.content, schema.TextContentBlock):
+                self.turn.reply.append(update.content.text, update.message_id)
+        elif isinstance(update, schema.AgentPlanUpdate):
+            step = next((e.content for e in update.entries if e.status == "in_progress"), "")
+            self.turn.reply.plan(step)
         elif isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
             # Never export thoughts, tool titles, arguments, file paths or tool output.
             if isinstance(update, schema.ToolCallStart):
@@ -185,13 +189,16 @@ class _Session:
 
     async def _prompt(self, conn: ClientSideConnection) -> None:
         assert self.session_id is not None
-        self.text = StringIO()
         self.tools = 0
         self.kinds.clear()
         self.prompting = True
         try:
             response = await conn.prompt(
-                session_id=self.session_id, prompt=[schema.TextContentBlock(text=self.turn.prompt)]
+                session_id=self.session_id,
+                prompt=[
+                    schema.TextContentBlock(text=self.turn.prompt),
+                    schema.TextContentBlock(text=PROGRESS_GUIDANCE),
+                ],
             )
         except asyncio.CancelledError:
             self.prompting = False
@@ -203,19 +210,18 @@ class _Session:
             self.prompting = False
         reason = response.stop_reason
         if reason == "cancelled":
-            self.text.close()
             self.turn.cancel("agent", self.owner.cfg.request_ttl)
             return
+        answer = self.turn.reply.answer()
         state: Status
-        if self.text.tell() > _MAX_REPLY:
+        if answer is None:
             state, reply = "failed", "ACP reply too large. Use file exchange."
         elif reason != "end_turn":
             state, reply = "failed", f"ACP stopped: {reason}."
-        elif not self.text.tell() and self.turn.denied:
+        elif not answer and self.turn.denied:
             state, reply = "failed", "ACP tool permission denied."
         else:
-            state, reply = "completed", self.text.getvalue()
-        self.text.close()
+            state, reply = "completed", answer
         if state == "completed" and self.can_restore:
             try:
                 self.owner.store.save(self.turn.context_id, self.session_id)
