@@ -84,6 +84,8 @@ send_message(message="补充测试建议", context_id="<原会话 ID>", request_
 a2a-mcp codex --port 8011 --enable-files
 ```
 
+默认每个文件最多 500MB，每个实例的托管存储上限为 2GB，分别可用 `--max-file-size` 和 `--storage-limit` 调整。共享目录模式下，已上传文件和暂存的输入副本都会占用配额。
+
 启用后，`get_agent_card` 的工具描述会标明支持文件收发，`send_message` 会说明何时传引用和请求文件产物。上传和下载的具体步骤随工具结果返回。客户端 Agent 需要有本地文件读写和 HTTP 请求权限，服务端 Agent 需要能访问文件地址或[共享目录](docs/operations.md#共享目录)。
 
 一次完整的文件交换包含以下步骤。

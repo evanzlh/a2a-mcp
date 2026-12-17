@@ -61,8 +61,8 @@ class Settings:
     file_mode: Literal["off", "http", "shared"] = "off"
     file_dir: Path | None = None
     file_ttl: int = 86400
-    max_file_size: int = 100 * 1024**2
-    storage_limit: int = 1024**3
+    max_file_size: int = 500 * 1024**2
+    storage_limit: int = 2 * 1024**3
     instructions: str | None = field(default=None, repr=False)
     ssh_reverse: str | None = None
     ssh_remote_port: int | None = None

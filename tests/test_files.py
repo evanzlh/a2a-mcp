@@ -1,12 +1,14 @@
 import asyncio
 import json
 import re
+import sys
 
 import httpx
 import pytest
 from conftest import call, gateway, worker
 from mcp import Client
 
+from a2a_mcp.cli import parse_args
 from a2a_mcp.config import Settings
 from a2a_mcp.files.store import FileStore
 from a2a_mcp.limits import BridgeError
@@ -97,6 +99,37 @@ async def test_roundtrip(tmp_path, mode):
         assert "instructions" not in text
         assert prompts(tmp_path)[0].startswith("process")
         assert text["message"] == "2 unspecified no files"
+
+
+@pytest.mark.parametrize("mode", ["http", "shared"])
+def test_file_limits_and_overrides(tmp_path, mode):
+    args = ["--acp", sys.executable, "--file-mode", mode, "--file-dir", str(tmp_path)]
+    direct = Settings(worker(tmp_path), file_mode=mode, file_dir=tmp_path)
+    cli = parse_args(args)
+    assert cli.max_file_size == direct.max_file_size == 500 * 1024**2
+    assert cli.storage_limit == direct.storage_limit == 2 * 1024**3
+    custom = parse_args([*args, "--max-file-size", "256MB", "--storage-limit", "3GB"])
+    assert custom.max_file_size == 256 * 1024**2 and custom.storage_limit == 3 * 1024**3
+
+
+async def test_default_file_limit_boundaries(tmp_path):
+    store = FileStore(Settings(worker(tmp_path), file_mode="http", file_dir=tmp_path))
+    store.prepare("at-limit.bin", 500 * 1024**2)
+    with pytest.raises(BridgeError, match="max-file-size"):
+        store.prepare("too-large.bin", 500 * 1024**2 + 1)
+
+    # Exercise the last byte of the instance quota without allocating gigabytes.
+    store.used = 2 * 1024**3 - 1
+
+    async def one_byte():
+        yield b"x"
+
+    for name in ("last.bin", "overflow.bin"):
+        store.prepare(name, 1)
+    _, last, overflow = store.items.values()
+    await store.write(last, one_byte())
+    with pytest.raises(BridgeError, match="Storage limit"):
+        await store.write(overflow, one_byte())
 
 
 async def test_invalid_files(tmp_path):

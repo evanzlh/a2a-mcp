@@ -155,8 +155,19 @@ Presets select a command only. Install the corresponding ACP executable first.
         "--file-dir", type=Path, help="Private storage root (required in shared mode)"
     )
     files.add_argument("--file-ttl", type=int, default=86400, help="File lifetime in seconds")
-    files.add_argument("--max-file-size", type=byte_count, default="100MB")
-    files.add_argument("--storage-limit", type=byte_count, default="1GB")
+    # Leave omitted limits to Settings so CLI and embedded servers agree.
+    files.add_argument(
+        "--max-file-size",
+        type=byte_count,
+        default=argparse.SUPPRESS,
+        help="Maximum size per file (default 500MB)",
+    )
+    files.add_argument(
+        "--storage-limit",
+        type=byte_count,
+        default=argparse.SUPPRESS,
+        help="Total managed storage per instance (default 2GB)",
+    )
     values = sys.argv[1:] if argv is None else argv
     separator = values.index("--") if "--" in values else len(values)
     args = vars(parser.parse_args(values[:separator]))
