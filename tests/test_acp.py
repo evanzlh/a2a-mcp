@@ -83,7 +83,8 @@ async def test_acp_mcp_real_http(tmp_path, mode, caplog):
         assert set(tools) == {"get_task", "cancel_task", "get_agent_card", "send_message"}
         assert "Test ACP — Review" in tools["send_message"].description
         card = await call(client, "get_agent_card")
-        assert card == {"name": "Test ACP", "description": "Review"}
+        assert card["name"] == "Test ACP" and card["description"] == "Review"
+        assert card["limits"]["default_task_timeout_seconds"] == 1800
         send = dict(message="first", request_id="retry")
         a = await call(client, "send_message", **send)
         assert a["status"] == "working"
@@ -113,8 +114,9 @@ async def test_acp_progress_cancel_and_concurrency(tmp_path, monkeypatch):
         b = await bridge.send("parallel")
         assert (await bridge.get(b["task_id"], 5))["message"] == "1 unspecified parallel"
         assert not waiter.done()
-        assert (await bridge.cancel(a["task_id"]))["status"] == "canceled"
-        assert (await waiter)["status"] == "canceled"
+        canceled = await bridge.cancel(a["task_id"])
+        assert canceled["status"] == "canceled" and canceled["cancel_reason"] == "client_request"
+        assert await waiter == canceled
         assert (tmp_path / "canceled").exists()
         with pytest.raises(BridgeError, match="expired"):
             await bridge.send("later", a["context_id"])
@@ -178,14 +180,51 @@ async def test_acp_files(tmp_path, transfer):
 
 
 async def test_acp_poll_timeout_does_not_cancel_worker(tmp_path):
-    async with backend(config(tmp_path, "--task-timeout", "1.5")) as bridge:
-        task = await bridge.send("hold")
+    async with backend(config(tmp_path, "--task-timeout", "0.25")) as bridge:
+        task = await bridge.send("hold", timeout_seconds=1.5)
         await wait_progress(bridge, task)
         snap = await bridge.get(task["task_id"], wait_seconds=1)
         assert snap["status"] == "working" and "read" in snap["message"]
+        assert snap["timeout_seconds"] == 1.5 and snap["elapsed_seconds"] >= 1
+        assert "cancel_reason" not in snap
         result = await bridge.get(task["task_id"], wait_seconds=3)
         assert result["status"] == "canceled"
+        assert result["cancel_reason"] == "timeout" and result["elapsed_seconds"] >= 1.5
     assert (tmp_path / "canceled").exists()
+
+
+async def test_acp_deadline_without_polling_or_client(tmp_path):
+    async with backend(config(tmp_path, "--max-concurrent", "1")) as bridge:
+        first = await bridge.send("first")
+        assert (await bridge.get(first["task_id"], 3))["status"] == "completed"
+        args = dict(context_id=first["context_id"], timeout_seconds=0.5, request_id="deadline")
+        task = await bridge.send("hold", **args)
+        # Observe session/cancel on the worker side without calling get_task.
+        session = bridge.backend.sessions[task["context_id"]]
+        await asyncio.wait([session.job], timeout=4)
+        assert (tmp_path / "canceled").exists()
+        assert not bridge.backend.active
+        result = await bridge.get(task["task_id"])
+        assert result["status"] == "canceled" and result["cancel_reason"] == "timeout"
+        assert "0.5 seconds" in result["message"]
+        assert await bridge.cancel(task["task_id"]) == result
+        assert await bridge.send("hold", **args) == task
+        new = await bridge.send("next")
+        assert (await bridge.get(new["task_id"], 3))["status"] == "completed"
+
+
+@pytest.mark.parametrize("task_expires_first", [True, False])
+async def test_task_deadline_includes_acp_initialization(tmp_path, monkeypatch, task_expires_first):
+    monkeypatch.setenv("TEST_ACP_VARIANT", "no-init")
+    request_timeout, task_timeout = (5, 0.25) if task_expires_first else (0.25, 5)
+    async with backend(config(tmp_path, "--request-timeout", str(request_timeout))) as bridge:
+        task = await bridge.send("never", timeout_seconds=task_timeout)
+        result = await bridge.get(task["task_id"], wait_seconds=3)
+        if task_expires_first:
+            assert result["status"] == "canceled" and result["cancel_reason"] == "timeout"
+        else:
+            assert result["status"] == "failed" and "cancel_reason" not in result
+            assert result["message"] == "ACP initialization timed out."
 
 
 async def test_acp_expires_context_and_task(tmp_path):
@@ -280,6 +319,11 @@ async def test_acp_stop_reason(tmp_path, monkeypatch, reason, state):
         result = await bridge.get(task["task_id"], 5)
         assert result["status"] == state
         assert "partial" not in result["message"]
+        if state == "canceled":
+            assert result["cancel_reason"] == "agent" and "agent" in result["message"]
+            assert await bridge.cancel(task["task_id"]) == result
+        else:
+            assert "cancel_reason" not in result
 
 
 async def test_acp_oversize_reply_and_recovery(tmp_path):

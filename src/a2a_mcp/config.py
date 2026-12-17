@@ -13,6 +13,9 @@ from urllib.parse import urlsplit
 
 from .local import AcpAgent
 
+DEFAULT_TASK_TIMEOUT = 1800
+DEFAULT_MAX_TASK_TIMEOUT = 7200
+
 
 def check_url(url: str, *, query: bool = False) -> None:
     parts = urlsplit(url)
@@ -56,7 +59,8 @@ class Settings:
     max_concurrent: int = 8
     rate_limit: int = 60
     request_timeout: float = 30
-    task_timeout: float = 600
+    task_timeout: float = DEFAULT_TASK_TIMEOUT
+    max_task_timeout: float = DEFAULT_MAX_TASK_TIMEOUT
     request_ttl: int = 3600
     file_mode: Literal["off", "http", "shared"] = "off"
     file_dir: Path | None = None
@@ -122,6 +126,7 @@ class Settings:
         for value in (
             self.request_timeout,
             self.task_timeout,
+            self.max_task_timeout,
             self.max_concurrent,
             self.rate_limit,
             self.request_ttl,
@@ -131,6 +136,8 @@ class Settings:
         ):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Limits and timeouts must be positive")
+        if self.task_timeout > self.max_task_timeout:
+            raise ValueError("--task-timeout cannot exceed --max-task-timeout")
 
     @property
     def base_url(self) -> str:

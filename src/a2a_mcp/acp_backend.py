@@ -53,12 +53,17 @@ class _AgentStdio(MessageSender):
 
 
 Status = Literal["working", "completed", "failed", "canceled"]
+CancelReason = Literal["timeout", "client_request", "agent"]
 
 
 @dataclass
 class Turn:
     context_id: str
     prompt: str
+    timeout_seconds: float
+    started_at: float = field(default_factory=lambda: asyncio.get_running_loop().time())
+    finished_at: float | None = None
+    cancel_reason: CancelReason | None = None
     task_id: str = field(default_factory=lambda: uuid4().hex)
     done: asyncio.Event = field(default_factory=asyncio.Event)
     state: Status = "working"
@@ -73,17 +78,37 @@ class Turn:
         if self.done.is_set():
             return
         self.state, self.message = state, message
+        self.finished_at = asyncio.get_running_loop().time()
         self.prompt = ""
         self.expires = time.monotonic() + ttl
         self.done.set()
 
+    def cancel(self, reason: CancelReason, ttl: int) -> None:
+        if self.done.is_set():
+            return
+        self.cancel_reason = reason
+        if reason == "timeout":
+            message = f"Task exceeded its execution timeout of {self.timeout_seconds:g} seconds."
+        elif reason == "client_request":
+            message = "Task canceled by the client."
+        else:
+            message = "Task canceled by the agent."
+        self.finish("canceled", message, ttl)
+
     def snapshot(self) -> Result:
+        end = (
+            self.finished_at if self.finished_at is not None else asyncio.get_running_loop().time()
+        )
         result: Result = dict(
             task_id=self.task_id,
             context_id=self.context_id,
             status=self.state,
             message=self.message,
+            timeout_seconds=self.timeout_seconds,
+            elapsed_seconds=round(end - self.started_at, 3),
         )
+        if self.cancel_reason:
+            result["cancel_reason"] = self.cancel_reason
         if self.denied:
             result["permission_denied"] = True
         if self.session_warning:
@@ -127,7 +152,7 @@ class _Session:
         **kwargs: Any,
     ) -> schema.RequestPermissionResponse:
         # The caller is another LLM. Ordinary messages never authorize privileged actions.
-        if self.prompting and self.session_id == session_id:
+        if self.prompting and not self.turn.done.is_set() and self.session_id == session_id:
             yolo = self.owner.agent.permission_mode == "yolo"
             wanted = "allow_once" if yolo else "reject_once"
             self.turn.denied |= not yolo
@@ -140,7 +165,7 @@ class _Session:
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
 
     async def session_update(self, session_id: str, update: object, **kwargs: Any) -> None:
-        if not self.prompting or session_id != self.session_id:
+        if not self.prompting or self.turn.done.is_set() or session_id != self.session_id:
             return
         if isinstance(update, schema.AgentMessageChunk):
             remaining = _MAX_REPLY + 1 - self.text.tell()
@@ -177,10 +202,12 @@ class _Session:
         finally:
             self.prompting = False
         reason = response.stop_reason
-        state: Status
         if reason == "cancelled":
-            state, reply = "canceled", ""
-        elif self.text.tell() > _MAX_REPLY:
+            self.text.close()
+            self.turn.cancel("agent", self.owner.cfg.request_ttl)
+            return
+        state: Status
+        if self.text.tell() > _MAX_REPLY:
             state, reply = "failed", "ACP reply too large. Use file exchange."
         elif reason != "end_turn":
             state, reply = "failed", f"ACP stopped: {reason}."
@@ -314,11 +341,11 @@ class AcpBackend:
             except sqlite3.Error:
                 log.warning("Could not prune expired ACP sessions")
 
-    def send(self, prompt: str, context_id: str | None) -> Turn:
+    def send(self, prompt: str, context_id: str | None, timeout_seconds: float) -> Turn:
         self._prune()
         if len(self.turns) >= _MAX_TASKS:
             raise BridgeError("ACP task history is full. Retry after older tasks expire.")
-        turn = Turn(context_id or uuid4().hex, prompt)
+        turn = Turn(context_id or uuid4().hex, prompt, timeout_seconds)
         if context_id and context_id in self.sessions:
             session = self.sessions[context_id]
             if session.turn.checkpointed:
@@ -346,11 +373,11 @@ class AcpBackend:
             raise BridgeError("Task not found or expired")
         return turn
 
-    async def cancel(self, turn: Turn) -> None:
+    async def cancel(self, turn: Turn, reason: CancelReason) -> None:
         if not turn.done.is_set():
             session = self.sessions[turn.context_id]
             self._retire(session)
-            turn.finish("canceled", "", self.cfg.request_ttl)
+            turn.cancel(reason, self.cfg.request_ttl)
             await asyncio.wait([session.job])
 
     async def close(self) -> None:

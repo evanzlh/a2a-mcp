@@ -40,6 +40,10 @@ def test_only_acp_presets():
         ["--public-url", "https://server.invalid"],
         ["--file-mode", "shared"],
         ["--task-timeout", "nan"],
+        ["--task-timeout", "0"],
+        ["--max-task-timeout", "inf"],
+        ["--max-task-timeout", "-1"],
+        ["--task-timeout", "123", "--max-task-timeout", "122"],
         ["--request-timeout", "inf"],
         ["--max-concurrent", "0"],
         ["--port", "65536"],
@@ -51,6 +55,14 @@ def test_only_acp_presets():
 def test_invalid_args(args):
     with pytest.raises(SystemExit):
         parse_args(["--acp", sys.executable, *args] if args else [])
+
+
+def test_task_timeout_options():
+    args = ["--acp", sys.executable]
+    cfg = parse_args(args)
+    assert (cfg.task_timeout, cfg.max_task_timeout) == (1800, 7200)
+    cfg = parse_args([*args, "--task-timeout", "9000", "--max-task-timeout", "9000"])
+    assert (cfg.task_timeout, cfg.max_task_timeout) == (9000, 9000)
 
 
 def test_public_access_and_private_arguments(monkeypatch):

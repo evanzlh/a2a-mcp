@@ -4,7 +4,7 @@ import json
 import secrets
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeAlias
 from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
@@ -122,7 +122,16 @@ class _BridgeServer(MCPServer[Any]):
 def make_server(bridge: Bridge) -> MCPServer[Any]:
     profile = AgentProfile.from_settings(bridge.cfg)
     summary = profile.summary
-    markdown = bridge.cfg.instructions or profile.markdown()
+    markdown = profile.markdown()
+    TaskTimeout: TypeAlias = Annotated[
+        float,
+        Field(
+            strict=True,
+            gt=0,
+            le=bridge.cfg.max_task_timeout,
+            description="Execution limit in seconds for this task only. Omit for the server default.",
+        ),
+    ]
     server = _BridgeServer(
         name=profile.name,
         version=__version__,
@@ -149,7 +158,10 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         card_description += " Supports file inputs and outputs via managed file exchange."
 
     @server.tool(
-        description=f"{card_description}\nRead the Markdown guide if needed. Delegate via send_message.",
+        description=(
+            f"{card_description}\nRead the Markdown guide and task limits if needed. "
+            "Delegate via send_message with optional timeout_seconds."
+        ),
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     )
     async def get_agent_card() -> Annotated[CallToolResult, AgentProfile]:
@@ -162,7 +174,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         f"{summary}\nDelegate a task. See get_agent_card for details. "
         f"Omit context_id to start. Use the returned context_id for follow-ups. "
         "Use a unique request_id per submission and reuse it only on retry. "
-        "While working, call get_task with wait_seconds=30."
+        f"{profile.limits.guidance} While working, call get_task with wait_seconds=30."
     )
     if bridge.transfers:
         store = bridge.transfers.store
@@ -196,9 +208,11 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             request_id: Identifier | None = None,
             files: Annotated[list[FileRef], Field(max_length=64)] | None = None,
             accept_files: bool = False,
+            timeout_seconds: TaskTimeout = bridge.cfg.task_timeout,
         ) -> TaskResult:
             return await task_reply(
-                ctx, bridge.send(message, context_id, request_id, files, accept_files)
+                ctx,
+                bridge.send(message, context_id, request_id, files, accept_files, timeout_seconds),
             )
     else:
 
@@ -208,13 +222,17 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             message: Annotated[str, Field(min_length=1)],
             context_id: Identifier | None = None,
             request_id: Identifier | None = None,
+            timeout_seconds: TaskTimeout = bridge.cfg.task_timeout,
         ) -> TaskResult:
-            return await task_reply(ctx, bridge.send(message, context_id, request_id))
+            return await task_reply(
+                ctx, bridge.send(message, context_id, request_id, timeout_seconds=timeout_seconds)
+            )
 
     @server.tool(
         description=(
             "Get task status and results. Wait for completion, failure or cancellation. "
             "A wait timeout does not cancel the task. Repeat while working. "
+            "Compare elapsed_seconds with timeout_seconds. If canceled, check cancel_reason. "
             "message may summarize recent tool activity. "
             "permission_denied=true means at least one tool request was denied."
         ),

@@ -16,7 +16,7 @@ from typing import get_args
 import uvicorn
 
 from . import __version__
-from .config import Settings, default_state_dir
+from .config import DEFAULT_MAX_TASK_TIMEOUT, DEFAULT_TASK_TIMEOUT, Settings, default_state_dir
 from .local import PRESETS, AcpAgent, PermissionMode
 from .server import application
 from .tunnel import TunnelError, supervise
@@ -132,8 +132,14 @@ Presets select a command only. Install the corresponding ACP executable first.
     parser.add_argument(
         "--task-timeout",
         type=float,
-        default=600,
-        help="Attempt cancellation after this many seconds",
+        default=DEFAULT_TASK_TIMEOUT,
+        help="Default task execution limit in seconds before cancellation (default %(default)s)",
+    )
+    parser.add_argument(
+        "--max-task-timeout",
+        type=float,
+        default=DEFAULT_MAX_TASK_TIMEOUT,
+        help="Maximum timeout_seconds accepted by send_message (default %(default)s)",
     )
     parser.add_argument(
         "--request-ttl",

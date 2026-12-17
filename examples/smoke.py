@@ -60,11 +60,17 @@ async def check(port):
             return result.structured_content
 
         card = await call("get_agent_card")
-        assert set(card) == {"name", "description", "instructions"}
+        assert card["limits"] == {
+            "default_task_timeout_seconds": 1800,
+            "max_task_timeout_seconds": 7200,
+        }
         assert card["name"] == "Postcard" and "city name" in card["instructions"]
-        submitted = await call("send_message", message="Shanghai", request_id="demo-1")
+        submitted = await call(
+            "send_message", message="Shanghai", request_id="demo-1", timeout_seconds=4500
+        )
         first = await call("get_task", task_id=submitted["task_id"], wait_seconds=5)
         assert first["status"] == "completed" and first["message"] == "City saved.", first
+        assert first["timeout_seconds"] == 4500
         second = await call(
             "send_message",
             message="Write a postcard",
@@ -74,6 +80,7 @@ async def check(port):
         )
         final = await call("get_task", task_id=second["task_id"], wait_seconds=5)
         assert final["status"] == "completed", final
+        assert final["timeout_seconds"] == 1800
         async with httpx.AsyncClient(trust_env=False) as http:
             file = final["files"][0]
             download = await http.get(file["ref"])

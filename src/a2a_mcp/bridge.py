@@ -31,10 +31,10 @@ class Bridge:
 
     async def _watch(self, turn: Turn, request_id: str | None) -> None:
         try:
-            async with asyncio.timeout(self.cfg.task_timeout):
+            async with asyncio.timeout_at(turn.started_at + turn.timeout_seconds):
                 await turn.done.wait()
         except TimeoutError:
-            await self.backend.cancel(turn)
+            await self.backend.cancel(turn, "timeout")
         self.limits.retain(request_id, turn.expires)
         # Seal the upload even if the client never asks for a result.
         if self.transfers:
@@ -56,16 +56,30 @@ class Bridge:
         request_id: str | None = None,
         files: list[FileRef] | None = None,
         accept_files: bool = False,
+        timeout_seconds: float | None = None,
     ) -> Result:
         if not message.strip():
             raise BridgeError("message cannot be blank")
+        timeout = self.cfg.task_timeout if timeout_seconds is None else timeout_seconds
+        if isinstance(timeout, bool) or not 0 < timeout <= self.cfg.max_task_timeout:
+            raise BridgeError(
+                f"timeout_seconds must be positive and at most {self.cfg.max_task_timeout:g}"
+            )
+        # The same effective deadline is a retry, even if the default was explicit.
+        timeout = float(timeout)
         attachments = files or []
         if self.transfers:
             attachments = self.transfers.provider_inputs(attachments)
         elif attachments or accept_files:
             raise BridgeError("File exchange is disabled on this instance")
         payload = json.dumps(
-            [message, context_id, [file.model_dump() for file in attachments], accept_files],
+            [
+                message,
+                context_id,
+                [file.model_dump() for file in attachments],
+                accept_files,
+                timeout,
+            ],
             sort_keys=True,
         )
         digest = hashlib.sha256(payload.encode()).digest()
@@ -76,7 +90,7 @@ class Bridge:
                 ex = store.new_exchange(accept_files)
                 try:
                     prompt = await self.transfers.prepare(message, attachments, ex)
-                    turn = self.backend.send(prompt, context_id)
+                    turn = self.backend.send(prompt, context_id, timeout)
                 except BaseException:
                     store.discard(ex)
                     raise
@@ -85,7 +99,7 @@ class Bridge:
                 ex.task = turn.task_id
                 turn.accepts_files = accept_files
             else:
-                turn = self.backend.send(message, context_id)
+                turn = self.backend.send(message, context_id, timeout)
             self.limits.retain(request_id, float("inf"))
             watcher = asyncio.create_task(self._watch(turn, request_id))
             self.jobs.add(watcher)
@@ -104,5 +118,5 @@ class Bridge:
 
     async def cancel(self, task_id: str) -> Result:
         turn = self.backend.find(task_id)
-        await self.backend.cancel(turn)
+        await self.backend.cancel(turn, "client_request")
         return await self._result(turn)

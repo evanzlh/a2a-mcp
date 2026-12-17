@@ -15,6 +15,7 @@ from starlette.routing import Route
 from ..limits import BridgeError
 from .store import CHUNK, FileStore, Item, token, validate_name
 
+_UPLOAD_TIMEOUT = 600
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -57,7 +58,7 @@ class FileRoutes:
             raise HTTPException(429)
         key = request.path_params["key"]
         try:
-            async with self.slots, asyncio.timeout(self.store.cfg.task_timeout):
+            async with self.slots, asyncio.timeout(_UPLOAD_TIMEOUT):
                 if request.method == "PUT":
                     item = next((i for i in self.store.items.values() if i.upload == key), None)
                     if not item or item.upload_until <= time.time():

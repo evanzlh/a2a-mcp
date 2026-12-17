@@ -49,6 +49,27 @@ async def test_file_discovery_and_submission_guidance(tmp_path, mode):
         assert "accept_files=true" in send
 
 
+async def test_upload_has_its_own_timeout(tmp_path, monkeypatch):
+    from a2a_mcp.files import routes
+
+    async def slow_body():
+        yield b"a"
+        await asyncio.sleep(0.15)
+        yield b"b"
+
+    async with (
+        gateway(file_mode="http", file_dir=tmp_path, task_timeout=0.05) as url,
+        httpx.AsyncClient(trust_env=False) as h,
+        Client(url + "/mcp") as c,
+    ):
+        assert routes._UPLOAD_TIMEOUT == 600
+        upload = await call(c, "prepare_upload", filename="slow", size=2)
+        assert (await h.put(upload["upload_url"], content=slow_body())).status_code == 201
+        monkeypatch.setattr(routes, "_UPLOAD_TIMEOUT", 0.05)
+        upload = await call(c, "prepare_upload", filename="timeout", size=2)
+        assert (await h.put(upload["upload_url"], content=slow_body())).status_code == 408
+
+
 @pytest.mark.parametrize("mode", ["http", "shared"])
 async def test_roundtrip(tmp_path, mode):
     async with (
@@ -72,6 +93,7 @@ async def test_roundtrip(tmp_path, mode):
             "files": [p["file"]],
             "accept_files": True,
             "request_id": "op1",
+            "timeout_seconds": 4500,
         }
         res = await call(c, "send_message", **args)
         assert "instructions" not in res
@@ -79,6 +101,7 @@ async def test_roundtrip(tmp_path, mode):
         reply = await c.call_tool("get_task", {"task_id": res["task_id"], "wait_seconds": 3})
         assert not reply.is_error
         answer = reply.structured_content
+        assert answer["timeout_seconds"] == 4500
         assert json.loads(reply.content[0].text) == answer
         for step in ("files[].ref", "HTTP GET", "local destination"):
             assert step in answer["instructions"]
@@ -95,6 +118,7 @@ async def test_roundtrip(tmp_path, mode):
         repeated = await call(c, "get_task", task_id=res["task_id"])
         assert repeated == answer
         plain = await call(c, "send_message", message="no files", context_id=res["context_id"])
+        assert plain["timeout_seconds"] == 1800
         text = await call(c, "get_task", task_id=plain["task_id"], wait_seconds=2)
         assert "instructions" not in text
         assert prompts(tmp_path)[0].startswith("process")

@@ -16,7 +16,7 @@ def test_no_skills_and_long_description():
         parse_args(["--acp", sys.executable, "--name", "Reviewer", "--description", description])
     )
     assert profile.summary == "Reviewer — " + " ".join(description.split())[:384]
-    assert profile.markdown() == f"# Reviewer\n\n{description}"
+    assert profile.markdown() == f"# Reviewer\n\n{description}\n\n{profile.limits.guidance}"
     assert profile.instructions is None
 
 
@@ -31,7 +31,12 @@ async def test_guide_is_opt_in(tmp_path, monkeypatch, mode):
     )
     assert cfg.instructions == text and "代码审查" not in repr(cfg)
     async with (
-        gateway(description=cfg.description, instructions=cfg.instructions) as base,
+        gateway(
+            description=cfg.description,
+            instructions=cfg.instructions,
+            task_timeout=90,
+            max_task_timeout=240,
+        ) as base,
         Client(base + "/mcp", mode=mode) as client,
     ):
         tools = await client.list_tools()
@@ -40,11 +45,14 @@ async def test_guide_is_opt_in(tmp_path, monkeypatch, mode):
         assert "代码审查" not in index and "Answer test questions" not in index
         result = await client.call_tool("get_agent_card", {})
         assert not result.is_error
-        assert result.content[0].text == text
+        guide = result.content[0].text
+        assert guide.startswith(text)
+        assert "90 seconds" in guide and "240 seconds" in guide and "timeout_seconds" in guide
         assert result.structured_content == {
             "name": "Bridge Test",
             "description": "Review changes",
             "instructions": text,
+            "limits": {"default_task_timeout_seconds": 90, "max_task_timeout_seconds": 240},
         }
 
 

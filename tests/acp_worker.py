@@ -128,6 +128,8 @@ for line in sys.stdin:
         assert not os.getenv("MCP_AUTH_TOKEN") and not os.getenv("A2A_AUTH_TOKEN")
         assert sys.argv[1:] == ["--literal", "one argument"]
         assert params["protocolVersion"] == 1
+        if variant == "no-init":
+            continue
         caps = {}
         if variant in ("load", "broken"):
             caps["loadSession"] = True
