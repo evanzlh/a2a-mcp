@@ -28,8 +28,26 @@ from .files.routes import FileRoutes
 from .limits import BridgeError, Result
 
 Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$")]
+TaskMessage = Annotated[
+    str,
+    Field(
+        min_length=1,
+        description=(
+            "State the delegated task, relevant context, constraints and expected outcome. "
+            "Match the depth of investigation to the request."
+        ),
+    ),
+]
 Wait = Annotated[
-    int, Field(ge=0, le=300, description="Wait up to this many seconds. Zero polls once.")
+    int,
+    Field(
+        ge=0,
+        le=300,
+        description=(
+            "Maximum seconds per call. Zero returns immediately. "
+            "Prefer 10–30 seconds for interactive tasks. Longer waits suit unattended tasks."
+        ),
+    ),
 ]
 TaskResult = Annotated[CallToolResult, Result]
 ToolContext = Context[Any, Request]
@@ -171,11 +189,14 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         )
 
     send_description = (
-        f"{summary}\nDelegate a task. See get_agent_card for details. "
-        f"Omit context_id to start. Use the returned context_id for follow-ups. "
+        f"{summary}\nDelegate a task. Preserve the user's intent, scope and constraints. "
+        "Avoid unrequested investigations, changes or deliverables. "
+        "For information requests, ask the worker to stay read-only by default. "
+        "See get_agent_card for details. "
+        "Omit context_id to start. Use the returned context_id for follow-ups. "
         "Use a unique request_id per submission and reuse it only on retry. "
-        f"{profile.limits.guidance} While working, call get_task with wait_seconds=30 "
-        "for the latest progress and result."
+        f"{profile.limits.guidance} While working, poll get_task. "
+        "For interactive tasks, prefer wait_seconds=30 or less."
     )
     if bridge.transfers:
         store = bridge.transfers.store
@@ -204,7 +225,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         )
         async def send_with_files(
             ctx: ToolContext,
-            message: Annotated[str, Field(min_length=1)],
+            message: TaskMessage,
             context_id: Identifier | None = None,
             request_id: Identifier | None = None,
             files: Annotated[list[FileRef], Field(max_length=64)] | None = None,
@@ -220,7 +241,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         @server.tool(description=send_description)
         async def send_message(
             ctx: ToolContext,
-            message: Annotated[str, Field(min_length=1)],
+            message: TaskMessage,
             context_id: Identifier | None = None,
             request_id: Identifier | None = None,
             timeout_seconds: TaskTimeout = bridge.cfg.task_timeout,
@@ -231,8 +252,9 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
 
     @server.tool(
         description=(
-            "Get task status and results. Wait for completion, failure or cancellation. "
-            "A wait timeout does not cancel the task. Repeat while working. "
+            "Get task status or wait for completion, failure or cancellation. "
+            "For interactive tasks, prefer waits of 30 seconds or less to check for user input "
+            "and report progress. A wait timeout does not cancel the task. Repeat while working. "
             "Compare elapsed_seconds with timeout_seconds. If canceled, check cancel_reason. "
             "While working, message may summarize tool activity. Optional progress.text is "
             "the latest worker update or active plan step, with progress.updated_at in UTC. "

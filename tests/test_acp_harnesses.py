@@ -278,7 +278,9 @@ async def test_harness_tool_roundtrip(tmp_path, monkeypatch, agent, yolo):
                     assert "Tools started: 1." in progress["message"]
                     assert MARKER not in str(progress) and "sample.txt" not in str(progress)
                     if agent == "codex-acp":
-                        assert "For long tasks, report" in str(evidence[0]["input"])
+                        worker_input = str(evidence[0]["input"])
+                        assert "delegated scope" in worker_input and "read-only" in worker_input
+                        assert "For long tasks, report" in worker_input
                         assert progress["progress"]["text"] == "Checking evidence"
                 finally:
                     release.set()

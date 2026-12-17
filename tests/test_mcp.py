@@ -21,6 +21,11 @@ async def test_mcp_card_and_tasks(mode):
         assert tools["get_agent_card"].annotations.read_only_hint
         assert tools["get_agent_card"].annotations.open_world_hint is False
         assert tools["get_task"].annotations.read_only_hint
+        poll = tools["get_task"]
+        assert "30 seconds or less" in poll.description and "user input" in poll.description
+        wait = poll.input_schema["properties"]["wait_seconds"]
+        assert (wait["minimum"], wait["default"], wait["maximum"]) == (0, 0, 300)
+        assert "10–30 seconds" in wait["description"] and "unattended" in wait["description"]
         for name in ("send_message", "cancel_task"):
             assert not (tools[name].annotations and tools[name].annotations.read_only_hint)
         assert "task_id" not in tools["send_message"].input_schema["properties"]
@@ -42,10 +47,33 @@ async def test_mcp_card_and_tasks(mode):
         assert done["status"] == "completed" and done["message"] == "1 unspecified city"
         assert done["timeout_seconds"] == 1800 and done["elapsed_seconds"] >= res["elapsed_seconds"]
         assert "cancel_reason" not in done
+        assert await call(c, "get_task", task_id=task, wait_seconds=300) == done
+        assert (await c.call_tool("get_task", {"task_id": task, "wait_seconds": 301})).is_error
         assert await call(c, "cancel_task", task_id=task) == done
         new = await call(c, "send_message", message="more", context_id=done["context_id"])
         assert new["task_id"] != task
         assert done["context_id"] == new["context_id"]
+
+
+async def test_worker_guidance_is_separate_from_the_task_and_public_card(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_ACP_VARIANT", "inspect-prompt")
+    async with (
+        gateway(trace=tmp_path, instructions="Public guide only") as base,
+        Client(base + "/mcp") as c,
+    ):
+        context = None
+        for message in ("Look up the current value.", "Save the requested summary."):
+            task = await call(c, "send_message", message=message, context_id=context)
+            done = await call(c, "get_task", task_id=task["task_id"], wait_seconds=3)
+            assert done["status"] == "completed"
+            original, guidance = json.loads((tmp_path / "prompt.json").read_text(encoding="utf-8"))
+            assert original["text"] == message
+            text = guidance["text"]
+            assert "delegated scope" in text and "investigation depth" in text
+            assert "read-only" in text and "only as required by the task" in text
+            assert "directly and concisely" in text and "level of detail" in text
+            assert text.count("[progress]") == 1 and "Public guide only" not in text
+            context = task["context_id"]
 
 
 async def test_concurrency_and_replay():

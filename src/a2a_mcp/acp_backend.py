@@ -24,6 +24,12 @@ from .sessions import SessionStore
 
 log = logging.getLogger(__name__)
 _MAX_TASKS = 1024
+WORKER_GUIDANCE = (
+    "\n\nStay within the delegated scope and constraints. "
+    "Match investigation depth to the task. For information requests, default to read-only actions. "
+    "Make changes, create files or produce other deliverables only as required by the task. "
+    "Answer directly and concisely, with the level of detail the task requires." + PROGRESS_GUIDANCE
+)
 
 
 class _AgentStdio(MessageSender):
@@ -197,7 +203,7 @@ class _Session:
                 session_id=self.session_id,
                 prompt=[
                     schema.TextContentBlock(text=self.turn.prompt),
-                    schema.TextContentBlock(text=PROGRESS_GUIDANCE),
+                    schema.TextContentBlock(text=WORKER_GUIDANCE),
                 ],
             )
         except asyncio.CancelledError:

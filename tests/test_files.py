@@ -32,6 +32,13 @@ async def test_file_discovery_and_submission_guidance(tmp_path, mode):
         tools = {t.name: t for t in (await client.list_tools()).tools}
         card = tools["get_agent_card"].description
         send = tools["send_message"].description
+        assert "intent, scope and constraints" in send and "read-only" in send
+        assert "unrequested investigations, changes or deliverables" in send
+        assert "wait_seconds=30 or less" in send
+        message = tools["send_message"].input_schema["properties"]["message"]
+        assert message["minLength"] == 1
+        assert "relevant context, constraints and expected outcome" in message["description"]
+        assert "depth of investigation" in message["description"]
         assert "Bridge Test — Answer test questions" in card
         assert "Private guide" not in str(tools) + client.instructions
         assert (await call(client, "get_agent_card"))["instructions"] == "Private guide"

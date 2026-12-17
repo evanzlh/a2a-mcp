@@ -84,7 +84,9 @@ async def test_dsh_direct_acp(tmp_path, local_model, options, monkeypatch):
             assert result["status"] == "completed" and result["message"] == "ok", result
             context = result["context_id"]
     assert "acp-one" in str(requests[-1]) and "acp-two" in str(requests[-1])
-    assert "[progress] " in str(requests[-1])
+    for prompt in requests:
+        assert "delegated scope" in str(prompt) and "read-only" in str(prompt)
+        assert "[progress] " in str(prompt)
     assert all("workspace-write" in policy for policy in policies)
     assert all("danger-full-access" not in policy for policy in policies)
 

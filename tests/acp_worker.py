@@ -185,6 +185,8 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert params["sessionId"] == SESSION
+        if variant == "inspect-prompt":
+            Path("prompt.json").write_text(json.dumps(params["prompt"]), encoding="utf-8")
         assert "[progress] " in params["prompt"][1]["text"]
         turn += 1
         prompt(params["prompt"][0]["text"])
