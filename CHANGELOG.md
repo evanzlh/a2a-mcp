@@ -1,5 +1,9 @@
 # 版本记录
 
+## 1.3.1 · 2026-12-17
+
+- `get_task` 提示交互式客户端在下次轮询前向用户简要转述 `progress.text` 中的实质性新进展，跳过重复内容和常规工具活动。返回字段和长轮询行为保持不变。
+
 ## 1.3.0 · 2026-12-17
 
 - 新增 [`--system-prompt FILE`](docs/operations.md#worker-系统提示词)，在创建和恢复会话时优先通过 ACP `systemPrompt` 追加 Worker 指令。未声明支持的 Worker 默认在每轮用户消息中接收指令。
