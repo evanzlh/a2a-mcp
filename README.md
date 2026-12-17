@@ -52,10 +52,13 @@ a2a-mcp --acp agy --port 8012 -- acp --disable-telemetry
 
 ```bash
 a2a-mcp codex --port 8011 --name Reviewer \
-  --description "检查代码变更并提出测试建议" --instructions examples/AGENT.md
+  --description "检查代码变更并提出测试建议" \
+  --instructions examples/AGENT.md --system-prompt examples/WORKER.md
 ```
 
 `get_agent_card` 和 `send_message` 的工具描述包含名称与能力摘要。客户端如采用延迟加载，可仅预加载 `get_agent_card`。完整 Markdown 在调用该工具后才返回。只在 `--instructions` 中放置允许调用方读取的内容。
+
+`--system-prompt FILE` 给 Worker 提供执行指令。桥接器优先通过 ACP 追加到原有指令，Worker 未声明支持时会发出警告，并将指令作为每轮用户消息的一部分。加上 `--system-prompt-strict` 可禁止回退。实际方式见 `get_task` 的 [`system_prompt_delivery` 字段](docs/operations.md#worker-系统提示词)。
 
 委派时请说明目标、相关背景、约束和预期结果，保留用户要求的范围。服务端会提醒 Worker 按需调查，信息查询默认只读，避免额外改动和交付物。这些提示不会改变 [Worker 的实际权限](docs/operations.md#权限模式)。
 

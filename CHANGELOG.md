@@ -1,5 +1,11 @@
 # 版本记录
 
+## 1.3.0 · 2026-12-17
+
+- 新增 [`--system-prompt FILE`](docs/operations.md#worker-系统提示词)，在创建和恢复会话时优先通过 ACP `systemPrompt` 追加 Worker 指令。未声明支持的 Worker 默认在每轮用户消息中接收指令。
+- `--system-prompt-strict` 禁止回退。任务快照的可选字段 `system_prompt_delivery` 和服务端日志显示实际方式。公开的 `--instructions` 仍只供调用方读取。
+- 按 Worker 指令内容和严格模式隔离持久化会话与文件引用。未配置提示词的实例保持原有行为。
+
 ## 1.2.1 · 2026-12-17
 
 - `send_message` 及其 `message` 参数引导调用方保留用户意图、范围和约束，避免额外调查、改动与交付物。

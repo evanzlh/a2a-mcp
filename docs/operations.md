@@ -74,6 +74,28 @@ Agent 自己已经允许的操作可能直接执行。`--acp-mode` 在发送提�
 
 `--name` 和 `--description` 生成工具摘要，名称最多 128 个字符，简介最多 384 个字符。`--instructions` 在启动时读取指定的 UTF-8 Markdown，调用 `get_agent_card` 后可见。桥接器不自动读取项目内的指令文件。请仅包含可以公开给调用方的说明。更新后重启并刷新客户端的工具列表。
 
+## Worker 系统提示词
+
+提供方可给一个实例的所有任务设置相同的执行指令。以下示例同时配置了[调用方可见的委派指南](../examples/AGENT.md)和[发送给 Worker 的审查指令](../examples/WORKER.md)。
+
+```bash
+a2a-mcp codex --port 8011 --cwd ./project \
+  --instructions examples/AGENT.md --system-prompt examples/WORKER.md
+```
+
+`--system-prompt FILE` 在服务启动时读取一次非空 UTF-8 文本。相对路径以启动命令所在目录为准，`--cwd` 只指定 Worker 的工作目录。修改文件后重启服务生效。指令内容或严格模式改变后，实例会隔离旧会话和旧文件引用。未设置此参数的实例沿用原来的存储目录。
+
+桥接器在首次委派或恢复会话时与 Worker 握手。服务日志会记录采用的方式。会话就绪后，`get_task` 的任务快照包含 `system_prompt_delivery`。未配置或仍在初始化时省略该字段。
+
+| `system_prompt_delivery` | Worker 收到的指令 |
+| --- | --- |
+| `acp_append` | 通过 ACP `systemPrompt` 追加到已有指令，保留 Worker 内置提示。具体模型角色由 Worker 决定 |
+| `user_message` | Worker 未声明支持，桥接器记录警告并在每轮用户消息中附加指令。它与用户请求处于相同层级，每轮都会占用上下文 |
+
+如需强制使用原生方式，请同时指定 `--system-prompt-strict`。Worker 未声明支持时，`send_message` 已提交的异步任务会在握手后以 `failed` 结束，任务内容不会发给 Worker。即使没有开启严格模式，已声明支持却拒绝原生请求的 Worker 也会使任务失败，桥接器不会降级重发。
+
+MCP 调用方不能通过工具参数设置此文件。桥接器不会在工具描述、Agent Card 或日志里直接展示指令正文。Worker 可能在会话历史中保存指令，也可能在回复中引用它。请勿写入密钥。提示词不会改变[审批和沙箱权限](#权限模式)。
+
 ## 远程接入
 
 ### SSH 反向隧道

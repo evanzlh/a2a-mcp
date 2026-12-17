@@ -40,6 +40,21 @@ a2a-mcp --acp /opt/bin/my-agent --port 8011 --cwd ./project \
 
 程序应支持 ACP v1 初始化、创建会话、文本提示及助手文本更新，标准输出只写协议帧。需要工具进度时发送 ACP 工具事件。需要回收或重启后续聊时，提供可持久化的 `session/resume` 或 `session/load`。桥接器不实现供 Agent 反向调用的终端或文件系统，也不代理交互式登录。无账号示例见 [demo_agent.py](../examples/demo_agent.py)。
 
+### 接收 Worker 系统提示词
+
+支持原生追加指令的 ACP 程序在 `initialize` 响应中声明 `agentCapabilities.sessionCapabilities.systemPrompt`，空对象 `{}` 即可。配置 [`--system-prompt FILE`](operations.md#worker-系统提示词) 后，桥接器在 `session/new`、`session/resume` 或 `session/load` 请求中传入以下字段。
+
+```json
+{
+  "systemPrompt": {
+    "mode": "append",
+    "content": [{"type": "text", "text": "只读审查指定的变更。"}]
+  }
+}
+```
+
+同一活跃会话的后续 `session/prompt` 不重复发送原生指令。未声明支持的程序默认在每轮 `session/prompt` 的第二个文本块中收到指令，位置在通用协作提示之前。严格模式禁止这种回退。没有配置文件时，桥接器省略 `systemPrompt`，保留原有消息格式。
+
 ### 让 Worker 汇报进度
 
 `session/prompt` 的第一个文本块保留原始任务和按需追加的文件指令。第二个文本块包含通用协作和进度提示，引导 Worker 遵守委派范围、按需调查、对信息查询默认只读，并在长任务的重要节点汇报。它随每轮提示发送，不会替换 Worker 的系统指令。`--instructions` 指定的委派指南仅通过 `get_agent_card` 提供给调用方。
