@@ -1,12 +1,17 @@
-# 从本仓库运行 a2a-mcp --config examples/worker.toml
+# 从仓库根目录运行 a2a-mcp --config examples/worker.toml
 [agent]
 type = "codex"
-cwd = ".."  # 相对于此文件，指向仓库根目录
-acp_mode = "read-only"
+# command = "codex-acp"  # 自定义启动程序时删除 type
+args = []
+cwd = ".."               # 本例指向仓库根目录。复制后改为目标项目路径
+permission_mode = "default"
+acp_mode = "read-only"   # Codex 的只读模式，使用其他 Agent 时请核对模式 ID
 system_prompt = '''
 只读审查指定的变更。每项发现附上文件位置、触发条件和实际影响。
 如果未发现问题，简要说明检查范围和尚未验证的部分。
 '''
+# system_prompt_file = "WORKER.md"  # 改用文件时删除上面的 system_prompt 整段
+system_prompt_strict = false
 
 [card]
 name = "Code Reviewer"
@@ -15,6 +20,29 @@ instructions = '''
 请提供要审查的提交、分支或文件路径，并说明预期行为。
 如果需要审查未提交的变更，请明确指出。
 '''
+# instructions_file = "AGENT.md"  # 改用文件时删除上面的 instructions 整段
 
 [server]
+host = "127.0.0.1"
 port = 8011
+# public_url = "https://worker.example.com"
+# state_dir = "~/.local/state/a2a-mcp"
+
+[task]
+timeout = 1800
+max_timeout = 7200
+max_concurrent = 8
+rate_limit = 60
+request_timeout = 30
+request_ttl = 3600
+
+[files]
+mode = "off"
+# dir = "~/.local/state/a2a-mcp/files"  # shared 模式必填
+ttl = 86400
+max_file_size = "500MB"
+storage_limit = "2GB"
+
+[ssh]
+# reverse = "user@server"  # 启用前在环境中设置 MCP_AUTH_TOKEN
+# remote_port = 18011      # 仅在设置 reverse 时可用
