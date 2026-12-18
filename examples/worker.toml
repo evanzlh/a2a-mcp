@@ -4,8 +4,8 @@ type = "codex"
 # command = "codex-acp"  # 自定义启动程序时删除 type
 args = []
 cwd = ".."               # 本例指向仓库根目录。复制后改为目标项目路径
-permission_mode = "default"
-acp_mode = "read-only"   # Codex 的只读模式，使用其他 Agent 时请核对模式 ID
+acp_mode = "read-only"       # 让 Codex 使用只读沙箱。省略时沿用 Agent 自己的模式
+permission_mode = "default"  # 拒绝发给 a2a-mcp 的审批请求。yolo 会尝试逐次批准
 system_prompt = '''
 只读审查指定的变更。每项发现附上文件位置、触发条件和实际影响。
 如果未发现问题，简要说明检查范围和尚未验证的部分。
@@ -37,7 +37,7 @@ request_timeout = 30
 request_ttl = 3600
 
 [files]
-mode = "off"
+mode = "off"  # off 关闭附件交换，http 给 Worker URL，shared 给 Worker 本地路径
 # dir = "~/.local/state/a2a-mcp/files"  # shared 模式必填
 ttl = 86400
 max_file_size = "500MB"
