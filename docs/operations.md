@@ -125,6 +125,22 @@ a2a-mcp codex --port 8011 --ssh-reverse user@server --ssh-remote-port 18011
 
 **文件交换**　启用 `--file-mode http` 或 `shared` 后，远端通过同一 SSH 端口访问 `/files/*`，本机 Agent 使用本机地址或共享目录。桥接器根据已配置的入口生成文件链接。即使两端端口不同，也无需手工改链接。回环链接仅适合所在设备使用。
 
+#### 断线恢复与端口占用
+
+长期运行时，建议在**远端 SSH 服务器**上开启客户端存活检查。桥接器已设置 [`ServerAliveInterval 15` 和 `ServerAliveCountMax 3`](https://man.openbsd.org/ssh_config.5#ServerAliveInterval)，本机 SSH 客户端在远端约 45 秒无响应后会断开。若网络中断时远端没有收到断开通知，旧的 `sshd` 会话可能继续占用转发端口，导致新连接通过认证后仍无法转发。
+
+使用专用隧道账号时，可在远端 `sshd_config` 末尾加入以下配置，将 `a2a-tunnel` 换成实际的专用账号名。
+
+```sshconfig
+Match User a2a-tunnel
+    ClientAliveInterval 30
+    ClientAliveCountMax 3
+```
+
+用 `sshd -t` 检查配置，通过后重载 SSH 服务并重新建立隧道。配置只对新连接生效。按此设置，[远端 sshd](https://man.openbsd.org/sshd_config.5#ClientAliveInterval) 会在客户端约 90 秒无响应后关闭会话。能正常响应探测的空闲连接会保留。端口释放后，桥接器按原退避策略重试。
+
+重连时若连续 3 次收到远端转发失败的报告，桥接器会在该轮失败中提示一次。OpenSSH 客户端无法仅凭这条错误区分端口占用和转发策略限制。请核对远端 SSH 服务日志和端口监听者，例如在 Linux 上用 `sudo ss -ltnp 'sport = :18011'` 检查示例端口。确认旧会话失效且没有其他用途后再处理。桥接器不会结束远端进程或自动更换端口。
+
 ### HTTPS 反向代理
 
 建议在提供 Agent 的设备上运行桥接器。以下示例由同机 HTTPS 反向代理转发到回环地址。环境变量通过服务管理器或秘密管理工具注入。

@@ -12,10 +12,15 @@ from .config import Settings
 log = logging.getLogger(__name__)
 _START_TIMEOUT = 30
 _MAX_RETRY = 30
+_FORWARD_WARNING_AFTER = 3
 
 
 class TunnelError(Exception):
     """A diagnostic safe to show without echoing SSH debug logs."""
+
+
+class _RemoteForwardError(TunnelError):
+    """OpenSSH reported a rejected forward without identifying the server-side cause."""
 
 
 def _command(cfg: Settings) -> list[str]:
@@ -54,7 +59,7 @@ async def _ready(stderr: asyncio.StreamReader, port: int) -> None:
         if b"overridden by server GatewayPorts" in line:
             raise TunnelError("The SSH server overrides loopback binding. Check GatewayPorts")
         if b"remote port forwarding failed" in line or b"remote forward failure" in line:
-            raise TunnelError(
+            raise _RemoteForwardError(
                 f"Cannot bind remote 127.0.0.1:{port}. Check SSH forwarding permissions "
                 "or choose a free --ssh-remote-port"
             )
@@ -111,6 +116,7 @@ async def _connect(cfg: Settings) -> asyncio.subprocess.Process:
 async def supervise(cfg: Settings) -> None:
     """Fail the first startup clearly. After a confirmed bind, reconnect in place."""
     connected = False
+    forward_failures = 0
     delay = 1
     while True:
         try:
@@ -119,8 +125,18 @@ async def supervise(cfg: Settings) -> None:
             reason = str(exc) or "Timed out waiting for SSH remote forwarding"
             if not connected:
                 raise TunnelError(reason) from None
+            forward_failures = forward_failures + 1 if isinstance(exc, _RemoteForwardError) else 0
+            if forward_failures == _FORWARD_WARNING_AFTER:
+                reason = (
+                    f"Cannot bind remote 127.0.0.1:{cfg.remote_port} after {forward_failures} "
+                    "consecutive attempts. Check the remote listener and forwarding permissions. "
+                    "A stale SSH session may still hold the port. To expire unresponsive "
+                    "sessions, configure ClientAliveInterval 30 and ClientAliveCountMax 3 "
+                    "in sshd_config for the tunnel account"
+                )
         else:
             connected = True
+            forward_failures = 0
             started = monotonic()
             try:
                 print(

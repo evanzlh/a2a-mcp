@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -57,6 +58,7 @@ def test_default_mapping(host, target, monkeypatch):
     cmd = tunnel._command(cfg)
     assert cmd[-4:] == ["-R", f"127.0.0.1:8011:{target}:8011", "--", "agent-box"]
     assert "ExitOnForwardFailure=yes" in cmd and "StrictHostKeyChecking=yes" in cmd
+    assert "ServerAliveInterval=15" in cmd and "ServerAliveCountMax=3" in cmd
     assert "BatchMode=yes" in cmd and cfg.ssh_url == "http://127.0.0.1:8011"
 
 
@@ -101,6 +103,44 @@ async def test_handshake_failure(reply, error):
     stream.feed_eof()
     with pytest.raises(tunnel.TunnelError, match=error):
         await tunnel._ready(stream, 18011)
+
+
+async def test_repeated_forward_failures_during_reconnect(monkeypatch, caplog):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-token")
+    cfg = parse_args([*SOURCE, "--ssh-reverse", "remote", "--ssh-remote-port", "18011"])
+    bound = b"debug1: remote forward success for: listen 127.0.0.1:18011, connect 127.0.0.1:9000"
+    failed = b"debug1: remote forward failure for: listen 127.0.0.1:18011, connect 127.0.0.1:9000"
+    denied = b"Error: remote port forwarding failed for listen port 18011"
+    # Both a network error and a successful reconnect reset the counter.
+    interrupted = [bound, failed, failed, b"Connection timed out", failed, failed]
+    first_run = [bound, failed, denied, failed, failed]
+    second_run = [bound, denied, denied, denied]
+    replies = interrupted + first_run + second_run
+    delays = []
+    hints = []
+
+    async def start_ssh(*args, **kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(b"private SSH diagnostics\n" + replies[len(delays)] + b"\n")
+        stderr.feed_eof()
+        return Mock(stderr=stderr, returncode=255, wait=AsyncMock(return_value=255))
+
+    async def retry(delay):
+        delays.append(delay)
+        if "ClientAliveInterval" in caplog.text:
+            assert "127.0.0.1:18011" in caplog.text and "ClientAliveCountMax" in caplog.text
+            hints.append(len(delays))
+        assert "private SSH diagnostics" not in caplog.text
+        caplog.clear()
+        if len(delays) == len(replies):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start_ssh)
+    monkeypatch.setattr(asyncio, "sleep", retry)
+    with pytest.raises(asyncio.CancelledError):
+        await tunnel.supervise(cfg)
+    assert delays == [1, 2, 4, 8, 16] + [30] * (len(replies) - 5)
+    assert hints == [len(interrupted) + 4, len(replies)]
 
 
 FAKE_SSH = """
@@ -154,6 +194,7 @@ async def test_cli_forward_lifecycle(tmp_path, monkeypatch, unused_tcp_port, den
             _, log = await asyncio.wait_for(proc.communicate(), timeout=12)
             assert proc.returncode != 0
             assert b"--ssh-remote-port" in log and b"Remote MCP endpoint" not in log
+            assert b"ClientAliveInterval" not in log
             assert b"private SSH diagnostics" not in log
             return
         log = bytearray()

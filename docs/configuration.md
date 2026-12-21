@@ -271,6 +271,8 @@ dir = "~/.local/state/a2a-mcp/diagnostic-files"
 
 例如本机 `server.port = 8011`，远端 `ssh.remote_port = 18011`，远端客户端应连接 `http://127.0.0.1:18011/mcp`。详见[SSH 反向隧道](operations.md#ssh-反向隧道)。
 
+长期运行时，建议在远端 `sshd_config` 为隧道账号配置 `ClientAliveInterval` 和 `ClientAliveCountMax`，让失联会话及时释放端口。详见[断线恢复与端口占用](operations.md#断线恢复与端口占用)。
+
 ## 命令行覆盖与路径
 
 - **优先级**为显式命令行参数 > TOML > 程序默认值。命令行预设或 `--acp` 会覆盖配置中的 Agent 选择。`--` 后的参数整体替换 `agent.args`，只传 `--` 可清空额外参数。预设自带的参数仍然生效。
