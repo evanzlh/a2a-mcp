@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-使用已安装并登录的 Codex 时，把下面两行保存为 `worker.toml` 即可。其他 Agent 的准备工作见[预设安装说明](../README.md#选择-agent)。
+使用已安装并登录的 Codex 时，把下面两行保存为 `worker.toml` 即可。其他 Agent 的准备工作见[预设安装说明](../README.zh-CN.md#选择-agent)。
 
 ```toml
 [agent]

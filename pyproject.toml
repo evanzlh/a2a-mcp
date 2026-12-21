@@ -50,4 +50,4 @@ strict = true
 files = ["src"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/uv.lock"]
+include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/README.zh-CN.md", "/CHANGELOG.md", "/uv.lock"]

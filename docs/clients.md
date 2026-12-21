@@ -103,6 +103,6 @@ dsh --profile headless --patch "$PWD/review.patch.yml" --json \
 1. **能力发现**。在新会话中问“哪个远端助手能复核乘法？它的服务代号是什么？禁止调用工具或读取文件，不知道就说未知。”检查模型能否说出只写在服务端摘要里的代号。可在另一个端口配置不同能力，同时检查两个服务的选择。
 2. **按需读卡**。在服务端启动参数的 `--` 之前加入 `--instructions ./AGENT.md`，在该文件里写入独有的回执词和回复格式。重新连接后，请客户端“找到能复核乘法的助手，按它的委派说明让它核对 46 × 27，等到最终结果，报告回执词和答复。不要自己计算。”检查调用记录中的 `get_agent_card`、`send_message` 和 `get_task`，并核对回执词和 1242。
 3. **续聊与隔离**。第一条委派让对方记住一个随机词。第二条委派省略 `context_id`，询问刚才的词。第三条带回第一次返回的 `context_id` 再问一遍。只有第三条应能取回该词。验证时禁用共享记忆、文件和其他工具。
-4. **双向文件**。在服务端[开启文件交换](../README.md#双向文件)，确保两端都有相应的读写和网络权限。在客户端准备 `order.csv`，请它“把 order.csv 交给远程助手处理，让它把 count 列的总和写成 total.txt，再下载到当前目录”。核对 `send_message` 是否带了 `files` 和 `accept_files=true`，以及下载文件的内容。非交互式 Codex 如果报告需要审批，请检查客户端对 `prepare_upload` 和 `send_message` 的调用权限。服务端的权限设置只作用于提供方。
+4. **双向文件**。在服务端[开启文件交换](../README.zh-CN.md#双向文件)，确保两端都有相应的读写和网络权限。在客户端准备 `order.csv`，请它“把 order.csv 交给远程助手处理，让它把 count 列的总和写成 total.txt，再下载到当前目录”。核对 `send_message` 是否带了 `files` 和 `accept_files=true`，以及下载文件的内容。非交互式 Codex 如果报告需要审批，请检查客户端对 `prepare_upload` 和 `send_message` 的调用权限。服务端的权限设置只作用于提供方。
 
 工具加载、客户端批准调用、服务端 Agent 允许执行动作是三个独立环节。交互测试可以逐次批准。非交互测试若遇到拦截，可仅在本次会话中放行受信任服务的指定工具。Antigravity 可用 [权限设置](https://antigravity.google/docs/permissions/#antigravity-cli) 中的 `mcp(服务名/工具名)` 规则配合 `agy --settings`。其中 `send_message` 允许对方执行任务，需要单独评估。桥接器不会把服务端的审批请求转发给客户端。

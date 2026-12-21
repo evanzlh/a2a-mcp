@@ -7,7 +7,7 @@
 | 现有用法 | 1.0 中的做法 |
 | --- | --- |
 | `a2a-mcp codex`、`claude`、`pi` | 命令名不变。提供方还需要 `codex-acp`、`claude-agent-acp`、`pi-acp` 中对应的程序。只装原 CLI 可能无法启动 |
-| `antigravity`、`omp`、`codebuddy`、`dsh`、`openclaw` | 预设调用各自的 ACP 入口。详见[启动命令表](../README.md#选择-agent) |
+| `antigravity`、`omp`、`codebuddy`、`dsh`、`openclaw` | 预设调用各自的 ACP 入口。详见[启动命令表](../README.zh-CN.md#选择-agent) |
 | `--executable`、旧的 CLI 参数 | 用 `--acp COMMAND` 指定程序，`--` 之后写该 ACP 程序的参数。旧 CLI 的参数不会自动转换 |
 | DSH 的专用模型、状态和权限参数 | 使用 DSH 的原生配置、环境变量或 ACP 启动参数。可选依赖 `.[dsh]` 安装运行时。预设优先使用 PATH 上的 `dsh`。未设置 `DSH_HOME` 时，子进程使用 `<state-dir>/dsh` |
 | `--url`、`--rpc-url`、`A2A_AUTH_TOKEN` | 仅有 A2A 地址的服务无法直接接入。可在 Agent 所在机器运行 1.0，调用方改连它的 MCP 地址。必须继续接入纯 A2A 服务时请保留 `v0.8.0` |
