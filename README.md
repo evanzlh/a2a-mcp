@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <strong>Give your coding agent a teammate.</strong><br>
+  <strong>Let your agent call another agent, even on a different machine.</strong><br>
   Turn Codex, Claude Code, or another ACP agent into an MCP server in one command.
 </p>
 
@@ -23,9 +23,28 @@
   <a href="#remote-access">Remote access</a>
 </p>
 
-> Ask Codex on the dev box to check the build log against the latest commit. What broke, and what's the smallest test that would catch it?
+> Ask Codex on the dev box why the build failed after the last commit. Then ask it for the smallest test that would catch the bug.
 
-Run `a2a-mcp` where the code lives. Connect your assistant [locally](#quickstart) or [over SSH](#remote-access). Codex uses its own tools and login. Your assistant can check progress, ask follow-up questions, and [download files](#file-exchange).
+## Why a2a-mcp?
+
+- **One worker, one URL.** Configure the agent and working directory on the host. Your existing MCP client can start a task with just a message. No desktop app, central scheduler, or extra model required.
+- **Mix agents.** [Delegate from Antigravity to Codex or vice versa](#quickstart). All [eight presets](#supported-agents) and custom ACP commands expose the same [four MCP tools](#mcp-tools) by default.
+- **Work where the code lives.** The worker keeps its own checkout, tools, and login. Reach it over [reverse SSH](#remote-access) without opening a public MCP port, then follow up or [exchange files](#file-exchange) without a shared drive.
+
+<details>
+<summary><strong>How does this compare with Orca and T3 Code?</strong></summary>
+
+All three support multiple agents and remote work. For a lightweight way to delegate from your existing client, a2a-mcp needs just one MCP connection per worker.
+
+| Project | Best fit |
+| --- | --- |
+| **a2a-mcp** | Give an existing assistant access to one preconfigured worker, like a read-only reviewer. The client tracks tasks and conversations without managing projects or worktrees. |
+| [Orca](https://orca.dev/docs/cli/orchestration) | Coordinate a run with supervised workers, task dependencies, and decision gates across [local or remote worktrees](https://orca.dev/docs/ways-to-run). |
+| [T3 Code](https://t3.codes/docs/remote-access) | Manage coding sessions across devices in one interface, or let [external MCP clients](https://t3.codes/docs/outside-agents) inspect projects, launch threads, and monitor events. |
+
+Already using either one? For agents that support Streamable HTTP, add the worker's MCP URL in [Orca](https://orca.dev/docs/agents/mcp-servers) or [T3 Code](https://t3.codes/docs/tools). Use an address reachable from the client agent's host.
+
+</details>
 
 ## Demo
 
@@ -129,6 +148,8 @@ Client agent  ── MCP / Streamable HTTP ──▶  a2a-mcp  ── ACP / stdi
 
 ## MCP tools
 
+With several workers connected, your client can pick one from the name and description in the tool list. The full delegation guide loads only when the client calls `get_agent_card`.
+
 | Tool | What your client gets |
 | --- | --- |
 | `get_agent_card()` | Worker description, delegation instructions, and task limits |
@@ -203,6 +224,8 @@ Start a worker with `--enable-files` and connect your client to `http://127.0.0.
 a2a-mcp codex --port 8013 --name Analyst --enable-files
 ```
 
+**Pass the report to another worker.** With file exchange enabled on both endpoints, your client can forward the analyst's `files` array to a trusted reviewer's `send_message`. If the reviewer can reach the file URL, it can fetch the report directly. Your client never needs to download and re-upload it.
+
 <details>
 <summary>Upload a file and retrieve the result</summary>
 
@@ -216,14 +239,16 @@ Defaults are 500 MB per file and 2 GB of managed storage per instance. Adjust th
 
 ## Remote access
 
-Run the bridge on the machine with the repository. If it can SSH into the client machine, use a reverse tunnel. Configure non-interactive SSH login, verify the host key, and set `MCP_AUTH_TOKEN` in the bridge environment first.
+**Keep the worker's MCP port off the public network.** Run the bridge on the worker machine. It opens a reverse SSH tunnel to the client host, which must allow remote port forwarding. Configure non-interactive SSH login, verify the host key, and set `MCP_AUTH_TOKEN` in the bridge environment first.
 
 ```bash
 a2a-mcp codex --port 8011 --acp-mode read-only \
   --ssh-reverse user@client-host --ssh-remote-port 18011
 ```
 
-On `client-host`, connect to `http://127.0.0.1:18011/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>`. The tunnel reconnects automatically.
+On `client-host`, connect to `http://127.0.0.1:18011/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>`. A dropped tunnel leaves running tasks intact. The bridge reconnects automatically, and you can resume polling with the same `task_id`.
+
+In our [two-host test](docs/acp-validation.md#跨设备验证), DeepSeek Harness delegated to both Codex and Antigravity over reverse SSH. In a separate test, we interrupted the tunnel twice during one task and recovered the same task ID on retry.
 
 For an HTTPS reverse proxy, set `--public-url` to the public base URL without `/mcp`. Both non-loopback listeners and non-loopback public URLs require `MCP_AUTH_TOKEN`.
 

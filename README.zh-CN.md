@@ -3,7 +3,7 @@
 </h1>
 
 <p align="center">
-  <strong>给你的 AI 编程助手找个搭档。</strong><br>
+  <strong>让你常用的 Agent 直接调用另一台机器上的 Agent。</strong><br>
   一条命令，把 Codex、Claude Code 等支持 ACP 的 Agent 变成 MCP 服务。
 </p>
 
@@ -23,9 +23,28 @@
   <a href="#远程接入">远程接入</a>
 </p>
 
-> 让开发机上的 Codex 对照构建日志看一下最近的提交。哪里出了问题？最小的复现用例怎么写？
+> 让开发机上的 Codex 查查为什么上一次提交后构建失败了。再问问它，能复现这个问题的最小测试用例怎么写？
 
-在代码所在的机器上运行 `a2a-mcp`，让你的助手从[本机](#快速开始)或[另一台设备](#远程接入)连接。Codex 直接使用自己的工作目录、工具和登录账号。你可以在原会话里继续追问、查看进度，还能[把生成的文件取回来](#双向文件)。
+## 为什么选 a2a-mcp？
+
+- **一个 Worker，一个地址。** 在服务端选好 Agent 和工作目录，现有 MCP 客户端接入后发一条消息就能委派任务。无需另装桌面应用、部署中央调度器或配置额外的模型。
+- **不同 Agent 可以互相调用。** 让 Antigravity 把审查交给 Codex，也可以[反过来调用](#快速开始)。[八种预设](#选择-agent)和自定义 ACP 程序默认都提供[同样的四个 MCP 工具](#mcp-工具)。
+- **代码在哪，就在哪处理。** 远端 Worker 沿用自己的仓库、工具和登录账号。通过 [SSH 反向隧道](#远程接入)接入，无需对公网开放 MCP 端口。你可以继续追问，也可以在没有共享磁盘的情况下[双向传文件](#双向文件)。
+
+<details>
+<summary><strong>a2a-mcp、Orca 和 T3 Code 怎么选？</strong></summary>
+
+三者都支持多种 Agent 和远程工作。a2a-mcp 适合轻量接入，每个 Worker 只需在现有客户端里配置一个 MCP 连接。
+
+| 项目 | 适用场景 |
+| --- | --- |
+| **a2a-mcp** | 给现有助手接入一个配置好的 Worker，比如只读审查助手。客户端只需跟进任务和会话，无需管理对方的项目或工作树。 |
+| [Orca](https://orca.dev/docs/cli/orchestration) | 在[本地或远程工作树](https://orca.dev/docs/ways-to-run)中协调多个 Worker，管理任务依赖、跟踪执行，在关键步骤等待决策。 |
+| [T3 Code](https://t3.codes/docs/remote-access) | 在统一界面中跨设备管理编程会话，也可以让[外部 MCP 客户端](https://t3.codes/docs/outside-agents)查看项目、发起会话和跟踪事件。 |
+
+已经在用其中一款？可以在 [Orca](https://orca.dev/docs/agents/mcp-servers) 或 [T3 Code](https://t3.codes/docs/tools) 中添加 Worker 的 MCP 地址，供支持 Streamable HTTP 的 Agent 使用。请确认调用方所在的机器能访问该地址。
+
+</details>
 
 ## 免账号体验
 
@@ -129,6 +148,8 @@ codex mcp add reviewer --url http://127.0.0.1:8012/mcp
 
 ## MCP 工具
 
+接入多个 Worker 后，客户端可以根据工具列表中的名称和简介选择委派对象。只有调用 `get_agent_card` 时才会加载完整的委派指南。
+
 | 工具 | 客户端能拿到什么 |
 | --- | --- |
 | `get_agent_card()` | Worker 简介、委派指南和任务时限 |
@@ -203,6 +224,8 @@ TOML 内的相对路径以配置文件所在目录为准。显式传入的命令
 a2a-mcp codex --port 8013 --name Analyst --enable-files
 ```
 
+**把报告交给另一个 Worker 复核。** 两端都开启文件交换后，客户端可以把 Analyst 返回的 `files` 数组传给可信审查助手的 `send_message`。只要审查助手能访问文件链接，就可以直接下载报告，省去客户端先下载再上传的步骤。
+
 <details>
 <summary>查看上传文件和取回结果的步骤</summary>
 
@@ -216,14 +239,16 @@ a2a-mcp codex --port 8013 --name Analyst --enable-files
 
 ## 远程接入
 
-在代码所在的机器上运行桥接器。如果这台机器能通过 SSH 登录客户端所在的机器，就可以建立反向隧道。先配置免交互登录、核对主机指纹，并在桥接器的环境中设置 `MCP_AUTH_TOKEN`。
+**Worker 无需对公网开放 MCP 端口。** 在 Worker 所在的机器上启动桥接器，由它主动连接客户端主机，建立 SSH 反向隧道。客户端主机需要允许远程端口转发。先配置免交互登录、核对主机指纹，并在桥接器的环境中设置 `MCP_AUTH_TOKEN`。
 
 ```bash
 a2a-mcp codex --port 8011 --acp-mode read-only \
   --ssh-reverse user@client-host --ssh-remote-port 18011
 ```
 
-在 `client-host` 上连接 `http://127.0.0.1:18011/mcp`，请求头使用 `Authorization: Bearer <MCP_AUTH_TOKEN>`。已建立的隧道断开后会自动重连。
+在 `client-host` 上连接 `http://127.0.0.1:18011/mcp`，请求头使用 `Authorization: Bearer <MCP_AUTH_TOKEN>`。隧道断开时任务继续执行，桥接器会自动重连。重连后用原 `task_id` 继续查询即可。
+
+在[两台 Linux 主机的实测](docs/acp-validation.md#跨设备验证)中，DeepSeek Harness 通过反向隧道分别调用了 Codex 和 Antigravity。另一项测试在同一个任务执行期间两次中断隧道，重连后重试仍拿到了原任务 ID。
 
 使用 HTTPS 反向代理时，将 `--public-url` 设为不含 `/mcp` 的公共基址。监听地址或公共地址为非回环地址时，必须设置 `MCP_AUTH_TOKEN`。
 
