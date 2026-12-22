@@ -27,7 +27,8 @@
 
 ## 为什么选 a2a-mcp？
 
-- **一个 Worker，一个地址。** 在服务端选好 Agent 和工作目录，现有 MCP 客户端接入后发一条消息就能委派任务。无需另装桌面应用、部署中央调度器或配置额外的模型。
+- **客户端零侵入。** 继续使用你熟悉的 Codex、Claude Code 或其他 MCP 客户端。无需包装 CLI、向终端注入消息或额外运行客户端守护进程。
+- **一个 Worker，一个地址。** 在服务端选好 Agent 和工作目录，客户端接入后发一条消息就能委派任务。无需另装桌面应用、部署中央调度器或配置额外的模型。
 - **不同 Agent 可以互相调用。** 让 Antigravity 把审查交给 Codex，也可以[反过来调用](#快速开始)。[八种预设](#选择-agent)和自定义 ACP 程序默认都提供[同样的四个 MCP 工具](#mcp-工具)。
 - **代码在哪，就在哪处理。** 远端 Worker 沿用自己的仓库、工具和登录账号。通过 [SSH 反向隧道](#远程接入)接入，无需对公网开放 MCP 端口。你可以继续追问，也可以在没有共享磁盘的情况下[双向传文件](#双向文件)。
 
@@ -157,6 +158,12 @@ codex mcp add reviewer --url http://127.0.0.1:8012/mcp
 | `get_task(task_id, wait_seconds=0)` | 当前状态、可选的 `progress.text`，完成后从 `message` 读取答复 |
 | `cancel_task(task_id)` | 请求取消后的任务状态 |
 | `prepare_upload(filename, size?)` | 临时上传地址和文件引用，仅在开启[双向文件](#双向文件)后提供 |
+
+### 任务完成后，客户端 Agent 会被唤醒吗？
+
+Worker 异步执行任务。目前，`send_message` 通过普通工具结果返回 `task_id`。客户端用这个 ID 调用 `get_task`，只要状态还是 `working`，就继续查询。如果客户端 Agent 已经结束当前轮次，**a2a-mcp 不会在任务完成后主动唤醒它**。在结果保留期内，仍可用原 ID 查询。
+
+**我们希望由客户端原生跟踪任务。** 未来可由 Agent 的运行环境（Harness）通过 [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview) 跟踪委派任务，未支持该扩展的客户端仍可使用 `get_task`。即使通过 [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) 订阅了事件，收到通知后是否启动下一轮推理也由 Harness 决定。a2a-mcp 目前尚未实现这两项扩展。
 
 <details>
 <summary>查看明信片示例的工具调用、超时和重试规则</summary>

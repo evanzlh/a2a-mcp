@@ -27,7 +27,8 @@
 
 ## Why a2a-mcp?
 
-- **One worker, one URL.** Configure the agent and working directory on the host. Your existing MCP client can start a task with just a message. No desktop app, central scheduler, or extra model required.
+- **Zero client-side glue.** Keep using Codex, Claude Code, or your preferred MCP client. No CLI wrapper, terminal injection, or separate client daemon required.
+- **One worker, one URL.** Choose the agent and working directory on the host. Connect your client and send a message to start a task. No desktop app, central scheduler, or extra model required.
 - **Mix agents.** [Delegate from Antigravity to Codex or vice versa](#quickstart). All [eight presets](#supported-agents) and custom ACP commands expose the same [four MCP tools](#mcp-tools) by default.
 - **Work where the code lives.** The worker keeps its own checkout, tools, and login. Reach it over [reverse SSH](#remote-access) without opening a public MCP port, then follow up or [exchange files](#file-exchange) without a shared drive.
 
@@ -157,6 +158,12 @@ With several workers connected, your client can pick one from the name and descr
 | `get_task(task_id, wait_seconds=0)` | Current status, optional `progress.text`, and the final reply in `message` |
 | `cancel_task(task_id)` | Task status after requesting cancellation |
 | `prepare_upload(filename, size?)` | Temporary upload URL and file reference when [file exchange](#file-exchange) is enabled |
+
+### How results reach your agent
+
+The worker runs asynchronously. Today, `send_message` returns a `task_id` in a regular tool result. Call `get_task` with that ID and repeat while the status is `working`. If your agent ends its turn, **a2a-mcp won't wake it when the worker finishes**. You can check back with the same ID while the result is available.
+
+**Our goal is native task tracking.** The client's runtime (the harness) could follow delegated work through [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview), while clients without that extension could keep using `get_task`. Even with [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) subscriptions, the harness decides whether a notification starts a new turn. Neither extension is implemented in a2a-mcp yet.
 
 <details>
 <summary>See the demo’s tool calls, timeouts, and retry rules</summary>
