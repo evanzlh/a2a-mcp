@@ -4,7 +4,15 @@
 
 ## 任务和会话
 
-`send_message` 接受任务后立即返回 `working`、`task_id` 和 `context_id`。`get_task` 默认即时返回快照，`wait_seconds` 可以设置为 0 到 300。任务完成、失败、取消或等待窗口结束时返回。中途的工具事件和文字汇报只更新快照，不会提前结束长轮询。客户端断开连接不会取消执行。
+同一个 `/mcp` 地址按每次 `tools/call` 的能力声明自动选择结果格式。只有 `send_message` 会创建原生任务。客户端名称和版本号不参与判断，服务端无需额外开关。
+
+**原生 MCP Tasks**　协议版本为 `2026-07-28` 且 `params._meta["io.modelcontextprotocol/clientCapabilities"].extensions` 包含 `"io.modelcontextprotocol/tasks": {}` 时，`send_message` 返回 `resultType: "task"` 和 `taskId`。Harness 通过 `tasks/get` 轮询，建议间隔为 2 秒。执行期间，`statusMessage` 会显示最新公开进度或工具活动摘要。任务完成后是否自动开始下一轮推理，由客户端决定。当前不推送状态通知。
+
+- 正常完成时从 `result.structuredContent` 读取下表中的快照，包括 `context_id` 和可选的 `files`。Worker 执行失败属于工具错误，外层状态仍为 `completed`，内层 `result.isError` 为 `true`，快照状态为 `failed`。
+- `tasks/cancel` 返回确认。用 `tasks/get` 核实最终状态。取消或超时的原生状态为 `cancelled`，`statusMessage` 说明原因。任务不存在或已过期时返回 `-32602`。
+- 两种模式共享任务 ID 和重试记录。原生 `taskId` 也可用于 `get_task` 和 `cancel_task`。跨模式重试仍需复用同一 `request_id` 和原始参数。任务与结果仅保存在当前服务进程中。
+
+**普通工具**　其他请求沿用原有流程。`send_message` 接受任务后立即返回 `working`、`task_id` 和 `context_id`。`get_task` 默认即时返回快照，`wait_seconds` 可以设置为 0 到 300。任务完成、失败、取消或等待窗口结束时返回。中途的工具事件和文字汇报只更新快照，不会提前结束长轮询。客户端断开连接不会取消执行。
 
 **等待建议**　交互式任务每次建议等待 10–30 秒，方便客户端在两次查询之间检查用户补充、汇报进度。客户端何时处理新消息取决于它自身的调度。无人值守任务可选择更长的等待窗口。
 

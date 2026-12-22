@@ -28,6 +28,7 @@
 ## 为什么选 a2a-mcp？
 
 - **客户端零侵入。** 继续使用你熟悉的 Codex、Claude Code 或其他 MCP 客户端。无需包装 CLI、向终端注入消息或额外运行客户端守护进程。
+- **自动适配任务跟踪方式。** 声明支持 [MCP Tasks](#任务完成后客户端-agent-会被唤醒吗) 的客户端可以在后台跟踪任务。其他客户端连接同一地址，用 `get_task` 查询结果。
 - **一个 Worker，一个地址。** 在服务端选好 Agent 和工作目录，客户端接入后发一条消息就能委派任务。无需另装桌面应用、部署中央调度器或配置额外的模型。
 - **不同 Agent 可以互相调用。** 让 Antigravity 把审查交给 Codex，也可以[反过来调用](#快速开始)。[八种预设](#选择-agent)和自定义 ACP 程序默认都提供[同样的四个 MCP 工具](#mcp-工具)。
 - **代码在哪，就在哪处理。** 远端 Worker 沿用自己的仓库、工具和登录账号。通过 [SSH 反向隧道](#远程接入)接入，无需对公网开放 MCP 端口。你可以继续追问，也可以在没有共享磁盘的情况下[双向传文件](#双向文件)。
@@ -117,7 +118,7 @@ codex mcp add reviewer --url http://127.0.0.1:8012/mcp
 
 > 请让 Reviewer 检查它所在仓库的最近一次提交。如果发现行为回归，标出文件和行号。不要改动代码。等它完成后告诉我结果。
 
-在工具记录里确认客户端先调用了 `send_message`，再调用 `get_task`。接着说 **“问问刚才那位审查助手，它会优先补哪个测试？”** 这次客户端应带上前一轮返回的 `context_id`。
+在工具记录里确认客户端调用了 `send_message`。接下来，你可能会看到后台任务，也可能会看到 `get_task` 调用。接着说 **“问问刚才那位审查助手，它会优先补哪个测试？”** 这次客户端应带上前一轮返回的 `context_id`。
 
 <details>
 <summary>工具能列出来，第一次委派却失败了？</summary>
@@ -154,21 +155,22 @@ codex mcp add reviewer --url http://127.0.0.1:8012/mcp
 | 工具 | 客户端能拿到什么 |
 | --- | --- |
 | `get_agent_card()` | Worker 简介、委派指南和任务时限 |
-| `send_message(message, …)` | 立即返回本轮的 `task_id` 和整段会话的 `context_id` |
+| `send_message(message, …)` | 原生 MCP 任务句柄，或包含 `task_id` 和 `context_id` 的普通工具结果 |
 | `get_task(task_id, wait_seconds=0)` | 当前状态、可选的 `progress.text`，完成后从 `message` 读取答复 |
 | `cancel_task(task_id)` | 请求取消后的任务状态 |
 | `prepare_upload(filename, size?)` | 临时上传地址和文件引用，仅在开启[双向文件](#双向文件)后提供 |
 
 ### 任务完成后，客户端 Agent 会被唤醒吗？
 
-Worker 异步执行任务。目前，`send_message` 通过普通工具结果返回 `task_id`。客户端用这个 ID 调用 `get_task`，只要状态还是 `working`，就继续查询。如果客户端 Agent 已经结束当前轮次，**a2a-mcp 不会在任务完成后主动唤醒它**。在结果保留期内，仍可用原 ID 查询。
+两种模式共用一个 `/mcp` 地址。桥接器根据**每次** `send_message` 请求中声明的能力自动选择，无需按客户端配置。
 
-**我们希望由客户端原生跟踪任务。** 未来可由 Agent 的运行环境（Harness）通过 [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview) 跟踪委派任务，未支持该扩展的客户端仍可使用 `get_task`。即使通过 [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) 订阅了事件，收到通知后是否启动下一轮推理也由 Harness 决定。a2a-mcp 目前尚未实现这两项扩展。
+- **声明支持 [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview)** 时，客户端运行环境（Harness）通过 `tasks/get` 跟踪任务，完成后把工具结果和追问用的 `context_id` 交给 Agent。模型可以继续处理其他工作，无需调用 `get_task`。完成时是否自动唤醒 Agent，取决于 Harness 和当前会话。
+- **未声明支持**时，工具立即返回 `task_id`。状态为 `working` 时用 `get_task` 继续查询。Agent 停止轮询后仍可凭原 ID 取回保留期内的结果，桥接器不会主动唤醒它。
 
 <details>
 <summary>查看明信片示例的工具调用、超时和重试规则</summary>
 
-下面是[演示脚本](examples/smoke.py)的调用顺序，尖括号代表服务端返回的 ID。
+下面是[演示脚本](examples/smoke.py)使用普通工具时的调用顺序，尖括号代表服务端返回的 ID。
 
 ```text
 send_message(message="Shanghai", request_id="demo-1", timeout_seconds=4500)
@@ -217,7 +219,7 @@ TOML 内的相对路径以配置文件所在目录为准。显式传入的命令
 
 `--instructions` 指向调用方可通过 `get_agent_card` 读取的[公开指南](examples/AGENT.md)，`--system-prompt` 指向[发给 Worker 的执行指令](examples/WORKER.md)。使用 TOML 时，把内嵌文本改成 `card.instructions_file` 和 `agent.system_prompt_file` 即可。
 
-如果 Worker 未声明支持 ACP 原生系统提示词，桥接器会把指令附在每轮用户消息里。可用 `--system-prompt-strict` 禁止回退，通过 `get_task` 返回的 `system_prompt_delivery` 核对实际方式。两个文件都不要写入密钥。
+如果 Worker 未声明支持 ACP 原生系统提示词，桥接器会把指令附在每轮用户消息里。可用 `--system-prompt-strict` 禁止回退，通过任务结果中的 `system_prompt_delivery` 核对实际方式。两个文件都不要写入密钥。
 
 </details>
 
@@ -238,7 +240,7 @@ a2a-mcp codex --port 8013 --name Analyst --enable-files
 
 1. 调用 `prepare_upload(filename="sales.csv")`，将原始字节用 HTTP PUT 上传到 `upload_url`，确认响应为 HTTP 201。
 2. 将返回的 `file` 对象放入 `send_message` 的 `files` 数组。需要取回文件时设置 `accept_files=true`，没有输入文件时也可以单独设置。
-3. 用 `get_task` 等到任务完成，按返回的 `files[].ref` 逐个通过 HTTP GET 下载。文件链接自带临时凭据，请妥善保管。文件请求无需附加 MCP 令牌。
+3. 任务完成后，按返回的 `files[].ref` 逐个通过 HTTP GET 下载。文件链接自带临时凭据，请妥善保管。文件请求无需附加 MCP 令牌。
 
 默认单个文件上限为 500 MB，每个实例的托管存储上限为 2 GB，可用 `--max-file-size` 和 `--storage-limit` 调整。Worker 和桥接器能访问同一文件系统时，可用 `--file-mode shared --file-dir /path/to/exchange` 让 Worker 直接读写本地路径。
 

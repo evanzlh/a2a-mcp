@@ -1,6 +1,5 @@
 """One Streamable HTTP MCP endpoint for one ACP worker command."""
 
-import json
 import secrets
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
@@ -26,6 +25,7 @@ from .config import Settings
 from .files.exchange import FileRef
 from .files.routes import FileRoutes
 from .limits import BridgeError, Result
+from .mcp_tasks import MCPTasks, client_url, tool_result
 
 Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S+$")]
 TaskMessage = Annotated[
@@ -150,25 +150,21 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             description="Execution limit in seconds for this task only. Omit for the server default.",
         ),
     ]
+    tasks = MCPTasks(bridge)
     server = _BridgeServer(
         name=profile.name,
         version=__version__,
+        extensions=[tasks],
         instructions=f"{summary}\nDelegate with send_message. Use get_agent_card for details.",
     )
-
-    def client_url(ctx: ToolContext) -> str:
-        request = ctx.request_context.request
-        return bridge.cfg.client_url(request.headers.get("host", "") if request else "")
+    server.middleware.append(tasks.legacy_handshake)
 
     async def task_reply(ctx: ToolContext, operation: Awaitable[Result]) -> CallToolResult:
         try:
             result = await operation
         except BridgeError as exc:
             raise ToolError(str(exc)) from None
-        if bridge.transfers:
-            result = bridge.transfers.client_result(result, client_url(ctx))
-        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-        return CallToolResult(content=[TextContent(text=text)], structured_content=result)
+        return tool_result(bridge, ctx.request_context, result)
 
     # Clients can preload just this zero-argument tool as a compact capability index.
     card_description = summary
@@ -195,7 +191,8 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
         "See get_agent_card for details. "
         "Omit context_id to start. Use the returned context_id for follow-ups. "
         "Use a unique request_id per submission and reuse it only on retry. "
-        f"{profile.limits.guidance} While working, poll get_task. "
+        f"{profile.limits.guidance} Let the client track native MCP tasks. "
+        "If the tool returns task_id with status working, poll get_task until it finishes. "
         "For interactive tasks, prefer wait_seconds=30 or less."
     )
     if bridge.transfers:
@@ -211,7 +208,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             ctx: ToolContext, filename: str, size: Annotated[int, Field(ge=0)] | None = None
         ) -> Result:
             try:
-                return store.prepare(filename, size, client_url(ctx))
+                return store.prepare(filename, size, client_url(bridge, ctx.request_context))
             except BridgeError as exc:
                 raise ToolError(str(exc)) from None
 

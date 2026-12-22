@@ -7,6 +7,7 @@ import sqlite3
 import time
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -81,12 +82,16 @@ class Turn:
     session_warning: str = ""
     system_prompt_delivery: PromptDelivery | None = None
     expires: float = float("inf")
+    # MCP Tasks exposes wall-clock timestamps. Keep deadlines on the monotonic clock.
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime | None = None
 
     def finish(self, state: Status, message: str, ttl: int) -> None:
         if self.done.is_set():
             return
         self.state, self.message = state, message
         self.finished_at = asyncio.get_running_loop().time()
+        self.updated_at = datetime.now(UTC)
         self.prompt = ""
         self.reply.close()
         self.expires = time.monotonic() + ttl
@@ -179,6 +184,7 @@ class _Session:
     async def session_update(self, session_id: str, update: object, **kwargs: Any) -> None:
         if not self.prompting or self.turn.done.is_set() or session_id != self.session_id:
             return
+        progress, message = self.turn.reply.progress, self.turn.message
         if isinstance(update, schema.AgentMessageChunk):
             if isinstance(update.content, schema.TextContentBlock):
                 self.turn.reply.append(update.content.text, update.message_id)
@@ -196,6 +202,8 @@ class _Session:
             if status in ("completed", "failed"):
                 self.kinds.pop(update.tool_call_id, None)
             self.turn.message = f"Tools started: {self.tools}. Latest: {kind} ({status})."
+        if self.turn.reply.progress != progress or self.turn.message != message:
+            self.turn.updated_at = datetime.now(UTC)
 
     def _system_prompt(self, sessions: schema.SessionCapabilities) -> schema.SystemPrompt | None:
         cfg = self.owner.cfg

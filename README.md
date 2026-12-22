@@ -28,6 +28,7 @@
 ## Why a2a-mcp?
 
 - **Zero client-side glue.** Keep using Codex, Claude Code, or your preferred MCP client. No CLI wrapper, terminal injection, or separate client daemon required.
+- **Automatic task tracking.** Clients that advertise [MCP Tasks](#how-results-reach-your-agent) can follow work in the background. Other clients use the same endpoint and check results with `get_task`.
 - **One worker, one URL.** Choose the agent and working directory on the host. Connect your client and send a message to start a task. No desktop app, central scheduler, or extra model required.
 - **Mix agents.** [Delegate from Antigravity to Codex or vice versa](#quickstart). All [eight presets](#supported-agents) and custom ACP commands expose the same [four MCP tools](#mcp-tools) by default.
 - **Work where the code lives.** The worker keeps its own checkout, tools, and login. Reach it over [reverse SSH](#remote-access) without opening a public MCP port, then follow up or [exchange files](#file-exchange) without a shared drive.
@@ -117,7 +118,7 @@ codex mcp add reviewer --url http://127.0.0.1:8012/mcp
 
 > Use Reviewer to inspect the latest commit in its repository. Report any regression with a file and line number. Make no changes. Wait for the result.
 
-Look for `send_message` followed by `get_task` in the tool history. Try a follow-up like **“Ask the same reviewer which test it would add first.”** The client should reuse the returned `context_id`.
+Look for `send_message` in the tool history. Depending on your client, you’ll see a background task or calls to `get_task`. Try a follow-up like **“Ask the same reviewer which test it would add first.”** The client should reuse the returned `context_id`.
 
 <details>
 <summary>Tools show up, but the first task fails?</summary>
@@ -154,21 +155,22 @@ With several workers connected, your client can pick one from the name and descr
 | Tool | What your client gets |
 | --- | --- |
 | `get_agent_card()` | Worker description, delegation instructions, and task limits |
-| `send_message(message, …)` | A `task_id` for this turn and a `context_id` for the conversation, returned immediately |
+| `send_message(message, …)` | A native MCP task handle or a regular result with `task_id` and `context_id` |
 | `get_task(task_id, wait_seconds=0)` | Current status, optional `progress.text`, and the final reply in `message` |
 | `cancel_task(task_id)` | Task status after requesting cancellation |
 | `prepare_upload(filename, size?)` | Temporary upload URL and file reference when [file exchange](#file-exchange) is enabled |
 
 ### How results reach your agent
 
-The worker runs asynchronously. Today, `send_message` returns a `task_id` in a regular tool result. Call `get_task` with that ID and repeat while the status is `working`. If your agent ends its turn, **a2a-mcp won't wake it when the worker finishes**. You can check back with the same ID while the result is available.
+One `/mcp` endpoint handles both modes. The bridge checks the capabilities on **each** `send_message` call. No client-specific settings are needed.
 
-**Our goal is native task tracking.** The client's runtime (the harness) could follow delegated work through [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview), while clients without that extension could keep using `get_task`. Even with [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) subscriptions, the harness decides whether a notification starts a new turn. Neither extension is implemented in a2a-mcp yet.
+- **With [MCP Tasks](https://modelcontextprotocol.io/extensions/tasks/overview)** the harness follows the task with `tasks/get` and delivers the final tool result, including the `context_id` for follow-ups. The model can keep working without calling `get_task`. Whether completion starts a new turn depends on the harness and session.
+- **Without the extension** the tool returns a `task_id` immediately. Call `get_task` while the status is `working`. If the agent stops polling, it can check back later with that ID. The bridge won’t wake it up.
 
 <details>
 <summary>See the demo’s tool calls, timeouts, and retry rules</summary>
 
-The [working example](examples/smoke.py) follows this sequence. The IDs below stand for values returned by the server.
+The [working example](examples/smoke.py) uses the regular tools. The IDs below stand for values returned by the server.
 
 ```text
 send_message(message="Shanghai", request_id="demo-1", timeout_seconds=4500)
@@ -217,7 +219,7 @@ Relative paths resolve from the TOML file. Explicit CLI flags take precedence, s
 
 Use `--instructions` for the [public guide](examples/AGENT.md) returned by `get_agent_card` and `--system-prompt` for [worker instructions](examples/WORKER.md). In TOML, replace the inline strings with `card.instructions_file` and `agent.system_prompt_file`.
 
-If the worker lacks native ACP system prompt support, the bridge includes the instructions in each user message. Set `--system-prompt-strict` to reject that fallback. Inspect `system_prompt_delivery` in `get_task` to see which method was used. Keep secrets out of both files.
+If the worker lacks native ACP system prompt support, the bridge includes the instructions in each user message. Set `--system-prompt-strict` to reject that fallback. Inspect `system_prompt_delivery` in the task result to see which method was used. Keep secrets out of both files.
 
 </details>
 
@@ -238,7 +240,7 @@ a2a-mcp codex --port 8013 --name Analyst --enable-files
 
 1. Call `prepare_upload(filename="sales.csv")`. PUT the raw bytes to `upload_url` and check for HTTP 201.
 2. Pass the returned `file` object in the `files` array of `send_message`. Set `accept_files=true` to request outputs, even for a task with no inputs.
-3. Poll `get_task` until complete, then GET each returned `files[].ref`. File URLs carry temporary credentials. Keep them private and omit the MCP bearer token from file requests.
+3. Once the task completes, GET each returned `files[].ref`. File URLs carry temporary credentials. Keep them private and omit the MCP bearer token from file requests.
 
 Defaults are 500 MB per file and 2 GB of managed storage per instance. Adjust them with `--max-file-size` and `--storage-limit`. If the worker and bridge share a filesystem, `--file-mode shared --file-dir /path/to/exchange` gives the worker local paths.
 

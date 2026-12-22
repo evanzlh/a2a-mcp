@@ -38,9 +38,10 @@ class Bridge:
         self.limits.retain(request_id, turn.expires)
         # Seal the upload even if the client never asks for a result.
         if self.transfers:
-            await self._result(turn)
+            await self.snapshot(turn)
 
-    async def _result(self, turn: Turn) -> Result:
+    async def snapshot(self, turn: Turn) -> Result:
+        """Include published files for both regular tools and native MCP tasks."""
         result = turn.snapshot()
         if self.transfers and turn.accepts_files and turn.done.is_set():
             try:
@@ -114,9 +115,9 @@ class Bridge:
             with suppress(TimeoutError):
                 async with asyncio.timeout(wait_seconds):
                     await turn.done.wait()
-        return await self._result(turn)
+        return await self.snapshot(turn)
 
     async def cancel(self, task_id: str) -> Result:
         turn = self.backend.find(task_id)
         await self.backend.cancel(turn, "client_request")
-        return await self._result(turn)
+        return await self.snapshot(turn)
