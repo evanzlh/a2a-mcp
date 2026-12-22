@@ -61,32 +61,68 @@ async def wait_for(http, task_id, *, progress=None):
             await asyncio.sleep(0.03)
 
 
-async def test_legacy_handshake_does_not_offer_experimental_tasks():
-    headers = {
-        "accept": "application/json, text/event-stream",
-        "Mcp-Protocol-Version": "2025-11-25",
-    }
+@pytest.mark.parametrize("version", [None, "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_legacy_client_contract(version):
+    headers = {"accept": "application/json, text/event-stream"}
     async with (
         gateway() as base,
         httpx.AsyncClient(base_url=base, trust_env=False, headers=headers) as http,
     ):
-        request = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "clientInfo": {"name": "test", "version": "1"},
-                "capabilities": {},
-            },
-        }
-        caps = (await http.post("/mcp", json=request)).json()["result"]["capabilities"]
-        assert "tasks" not in caps and TASKS not in caps.get("extensions", {})
-        request.update(method="tasks/get", params={"taskId": "unknown"})
-        error = (await http.post("/mcp", json=request)).json()["error"]
-        assert error["code"] == METHOD_NOT_FOUND
+
+        async def legacy(method, **params):
+            request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            response = await http.post("/mcp", json=request)
+            return response.json()
+
+        if version:
+            init = await legacy(
+                "initialize",
+                protocolVersion=version,
+                clientInfo={"name": "test", "version": "1"},
+                capabilities={},
+            )
+            assert init["result"]["protocolVersion"] == version
+            caps = init["result"]["capabilities"]
+            assert "tasks" not in caps and TASKS not in caps.get("extensions", {})
+            http.headers["Mcp-Protocol-Version"] = version
+
+        # Alternate native and legacy requests on one connection. Discovery must
+        # never change a later call's behavior or the shared tool description.
         discovery = await rpc(http, "server/discover")
         assert discovery["capabilities"]["extensions"][TASKS] == {}
+        native_tools = (await rpc(http, "tools/list"))["tools"]
+        native_send = next(t for t in native_tools if t["name"] == "send_message")
+        assert "Let the client track native MCP tasks" in native_send["description"]
+        tools = (await legacy("tools/list"))["result"]["tools"]
+        assert {t["name"] for t in tools} == {
+            "get_agent_card",
+            "send_message",
+            "get_task",
+            "cancel_task",
+        }
+        desc = next(t for t in tools if t["name"] == "send_message")["description"]
+        assert "While working, poll get_task." in desc and "native MCP tasks" not in desc
+        for name in ("tasks/get", "tasks/cancel", "tasks/update"):
+            for params in ({}, {"taskId": "unknown", "inputResponses": {}}):
+                assert (await legacy(name, **params))["error"]["code"] == METHOD_NOT_FOUND
+
+        # Even an extension entry copied into an older envelope cannot opt it in.
+        meta = {"io.modelcontextprotocol/clientCapabilities": {"extensions": {TASKS: {}}}}
+        response = await legacy(
+            "tools/call", name="send_message", arguments={"message": "city"}, _meta=meta
+        )
+        result = response["result"]
+        assert "taskId" not in result and "resultType" not in result
+        submitted = json.loads(result["content"][0]["text"])
+        assert submitted["status"] == "working" and submitted["context_id"]
+        done = await legacy(
+            "tools/call",
+            name="get_task",
+            arguments={"task_id": submitted["task_id"], "wait_seconds": 5},
+        )
+        snapshot = json.loads(done["result"]["content"][0]["text"])
+        assert snapshot["status"] == "completed" and snapshot["message"] == "1 unspecified city"
+        assert snapshot["context_id"] == submitted["context_id"]
 
 
 async def test_per_request_negotiation_and_replay(tmp_path):

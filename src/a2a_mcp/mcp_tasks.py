@@ -10,6 +10,7 @@ from mcp.server.mcpserver import Extension, MethodBinding, require_client_extens
 from mcp.types import (
     HEADER_MISMATCH,
     INVALID_PARAMS,
+    METHOD_NOT_FOUND,
     CallToolRequestParams,
     CallToolResult,
     InputResponses,
@@ -34,6 +35,13 @@ class _UpdateParams(_TaskParams):
     input_responses: InputResponses
 
 
+_METHODS: dict[str, type[_TaskParams]] = {
+    "tasks/get": _TaskParams,
+    "tasks/cancel": _TaskParams,
+    "tasks/update": _UpdateParams,
+}
+
+
 def client_url(bridge: Bridge, ctx: RequestContext) -> str:
     host = ctx.request.headers.get("host", "") if ctx.request else ""
     return bridge.cfg.client_url(host)
@@ -54,27 +62,43 @@ def tool_result(
 class MCPTasks(Extension):
     identifier = "io.modelcontextprotocol/tasks"
 
-    def __init__(self, bridge: Bridge):
+    def __init__(self, bridge: Bridge, native_description: str):
         self.bridge = bridge
+        self.native_description = native_description
 
     def methods(self) -> list[MethodBinding]:
         return [
-            MethodBinding("tasks/get", _TaskParams, self._handle, _VERSIONS),
-            MethodBinding("tasks/cancel", _TaskParams, self._handle, _VERSIONS),
-            MethodBinding("tasks/update", _UpdateParams, self._handle, _VERSIONS),
+            MethodBinding(name, params, self._handle, _VERSIONS)
+            for name, params in _METHODS.items()
         ]
 
-    async def legacy_handshake(self, ctx: RequestContext, call_next: CallNext) -> HandlerResult:
-        # SDK 2.4 also publishes registered extensions on legacy initialize. Only
-        # server/discover should advertise our 2026 Tasks implementation.
+    def _supports_tasks(self, ctx: RequestContext) -> bool:
+        if ctx.protocol_version not in _VERSIONS:
+            return False
+        caps = ctx.session.client_capabilities
+        return caps is not None and self.identifier in (caps.extensions or {})
+
+    async def middleware(self, ctx: RequestContext, call_next: CallNext) -> HandlerResult:
+        # The SDK validates params before checking a binding's version. Legacy
+        # method probes must still get "method not found", even without a taskId.
+        if ctx.method in _METHODS and ctx.protocol_version not in _VERSIONS:
+            raise MCPError(code=METHOD_NOT_FOUND, message="Method not found", data=ctx.method)
         result = await call_next(ctx)
-        if ctx.method == "initialize" and isinstance(result, dict):
+        if not isinstance(result, dict):
+            return result
+        if ctx.method == "initialize":
+            # SDK 2.4 also publishes registered extensions on legacy initialize.
             caps = result["capabilities"]
             extensions = caps.get("extensions", {})
             if self.identifier in extensions:
                 del extensions[self.identifier]
                 if not extensions:
                     del caps["extensions"]
+        elif ctx.method == "tools/list" and self._supports_tasks(ctx):
+            # Change only this response, never the shared tool definition.
+            for tool in result["tools"]:
+                if tool["name"] == "send_message":
+                    tool["description"] = self.native_description
         return result
 
     async def intercept_tool_call(
@@ -82,10 +106,7 @@ class MCPTasks(Extension):
     ) -> HandlerResult:
         # Always submit through the normal tool, including validation and request_id replay.
         result = await call_next(ctx)
-        if params.name != "send_message" or ctx.protocol_version not in _VERSIONS:
-            return result
-        caps = ctx.session.client_capabilities
-        if not caps or self.identifier not in (caps.extensions or {}):
+        if params.name != "send_message" or not self._supports_tasks(ctx):
             return result
         if (
             not isinstance(result, CallToolResult)

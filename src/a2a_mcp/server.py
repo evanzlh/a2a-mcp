@@ -137,6 +137,33 @@ class _BridgeServer(MCPServer[Any]):
         return await super().call_tool(name, arguments, context)
 
 
+def _send_description(profile: AgentProfile, *, files: bool, native: bool) -> str:
+    tracking = (
+        "Let the client track native MCP tasks. "
+        "If the tool returns task_id with status working, poll get_task until it finishes."
+        if native
+        else "While working, poll get_task."
+    )
+    description = (
+        f"{profile.summary}\nDelegate a task. Preserve the user's intent, scope and constraints. "
+        "Avoid unrequested investigations, changes or deliverables. "
+        "For information requests, ask the worker to stay read-only by default. "
+        "See get_agent_card for details. "
+        "Omit context_id to start. Use the returned context_id for follow-ups. "
+        "Use a unique request_id per submission and reuse it only on retry. "
+        f"{profile.limits.guidance} {tracking} "
+        "For interactive tasks, prefer wait_seconds=30 or less."
+    )
+    if files:
+        description += (
+            " For each local file, call prepare_upload, use HTTP PUT, then pass the file "
+            "reference in files. Do not inline large file contents or send local filesystem "
+            "paths. If upload fails, report it without pasting the file. "
+            "Set accept_files=true when requesting file deliverables."
+        )
+    return description
+
+
 def make_server(bridge: Bridge) -> MCPServer[Any]:
     profile = AgentProfile.from_settings(bridge.cfg)
     summary = profile.summary
@@ -150,14 +177,16 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             description="Execution limit in seconds for this task only. Omit for the server default.",
         ),
     ]
-    tasks = MCPTasks(bridge)
+    files_enabled = bridge.transfers is not None
+    send_description = _send_description(profile, files=files_enabled, native=False)
+    tasks = MCPTasks(bridge, _send_description(profile, files=files_enabled, native=True))
     server = _BridgeServer(
         name=profile.name,
         version=__version__,
         extensions=[tasks],
         instructions=f"{summary}\nDelegate with send_message. Use get_agent_card for details.",
     )
-    server.middleware.append(tasks.legacy_handshake)
+    server.middleware.append(tasks.middleware)
 
     async def task_reply(ctx: ToolContext, operation: Awaitable[Result]) -> CallToolResult:
         try:
@@ -184,17 +213,6 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             structured_content=profile.model_dump(exclude_none=True),
         )
 
-    send_description = (
-        f"{summary}\nDelegate a task. Preserve the user's intent, scope and constraints. "
-        "Avoid unrequested investigations, changes or deliverables. "
-        "For information requests, ask the worker to stay read-only by default. "
-        "See get_agent_card for details. "
-        "Omit context_id to start. Use the returned context_id for follow-ups. "
-        "Use a unique request_id per submission and reuse it only on retry. "
-        f"{profile.limits.guidance} Let the client track native MCP tasks. "
-        "If the tool returns task_id with status working, poll get_task until it finishes. "
-        "For interactive tasks, prefer wait_seconds=30 or less."
-    )
     if bridge.transfers:
         store = bridge.transfers.store
 
@@ -212,14 +230,7 @@ def make_server(bridge: Bridge) -> MCPServer[Any]:
             except BridgeError as exc:
                 raise ToolError(str(exc)) from None
 
-        @server.tool(
-            name="send_message",
-            description=send_description
-            + " For each local file, call prepare_upload, use HTTP PUT, then pass the file "
-            "reference in files. Do not inline large file contents or send local filesystem "
-            "paths. If upload fails, report it without pasting the file. "
-            "Set accept_files=true when requesting file deliverables.",
-        )
+        @server.tool(name="send_message", description=send_description)
         async def send_with_files(
             ctx: ToolContext,
             message: TaskMessage,
